@@ -86,6 +86,12 @@ impl SendQueue {
         self.queue.back()
     }
 
+    /// The time the queue was last brought up to, if packets are queued. A snapshot must not be
+    /// taken before it.
+    pub(crate) fn updated_at(&self) -> Option<Instant> {
+        self.total.last
+    }
+
     pub(crate) fn snapshot(&mut self, now: Instant) -> QueueSnapshot {
         self.total.move_time_forward(now);
 

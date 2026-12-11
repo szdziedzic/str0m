@@ -443,6 +443,21 @@ impl StreamTx {
     pub(crate) fn set_fec_pt(&mut self, pt: Option<Pt>) {
         if let Some(fec) = &mut self.fec {
             fec.set_pt(pt);
+            self.recount_queue();
+        }
+    }
+
+    /// Takes the queue information again without moving time on, so that
+    /// [`StreamTx::queue_info()`] stops counting repair packets that were just dropped. For
+    /// callers that have no current time: it is as of the last sample, or of the last change to
+    /// the media queue if that is later.
+    fn recount_queue(&mut self) {
+        if let Some(info) = &self.queue_info {
+            let at = self
+                .send_queue
+                .updated_at()
+                .map_or(info.created_at, |t| t.max(info.created_at));
+            self.queue_state(at);
         }
     }
 
@@ -465,6 +480,7 @@ impl StreamTx {
             return false;
         }
         fec.set_encoder(encoder);
+        self.recount_queue();
         true
     }
 
@@ -1935,6 +1951,68 @@ mod test {
         assert_eq!(stream.fec_sent(), (0, 0));
         assert_eq!(forgotten.load(Ordering::Relaxed), 1, "the encoder is told");
         assert!(stream.has_fec_encoder(), "and kept");
+    }
+
+    #[test]
+    fn repair_dropped_with_its_encoder_leaves_the_queue_information() {
+        struct Copy;
+        impl FecEncoder for Copy {
+            fn push(&mut self, _now: Instant, packet: &[u8], emit: &mut dyn FnMut(&[u8])) {
+                emit(&packet[12..]);
+            }
+            fn tick(&mut self, _now: Instant, _emit: &mut dyn FnMut(&[u8])) {}
+            fn deadline(&self) -> Option<Instant> {
+                None
+            }
+            fn forget(&mut self) {}
+        }
+
+        let drops: [fn(&mut StreamTx); 2] = [
+            |stream| stream.set_fec_pt(None),
+            |stream| assert!(stream.set_fec_encoder(None)),
+        ];
+        for (i, drop_repair) in drops.into_iter().enumerate() {
+            let now = Instant::now();
+            let mut stream =
+                StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+            stream.set_fec_ssrc(Some(46.into()));
+            stream.set_fec_pt(Some(Pt::from(49)));
+            assert!(stream.set_fec_encoder(Some(Box::new(Copy))));
+            let fec = stream.fec.as_mut().unwrap();
+            fec.on_media_sent(now, &[1; 112], 0);
+            fec.handle_timeout(now, 0);
+            stream.queue_state(now);
+            let queued = stream.queue_info().expect("queue info");
+            assert_eq!((queued.byte_size(), queued.packet_count()), (100, 1));
+
+            drop_repair(&mut stream);
+            let left = stream.queue_info().expect("queue info");
+            assert_eq!((left.byte_size(), left.packet_count()), (0, 0), "case {i}");
+        }
+    }
+
+    #[test]
+    fn dropping_repair_does_not_count_queued_media_time_twice() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        stream.set_fec_ssrc(Some(46.into()));
+        stream.set_fec_pt(Some(Pt::from(49)));
+        stream.queue_state(start);
+
+        // Media queued after the last sample.
+        let write = RtpWrite::new(Pt::from(96), 1.into(), 0, start, vec![0_u8; 1000]);
+        stream.write_rtp(write);
+        stream.send_queue.handle_timeout(start + ms(10));
+        stream.set_fec_pt(None);
+        let info = stream.queue_info().expect("queue info");
+        assert_eq!(
+            (info.created_at(), info.packet_count()),
+            (start + ms(10), 1)
+        );
+
+        let snapshot = stream.queue_state(start + ms(20)).snapshot;
+        assert_eq!(snapshot.total_queue_time_origin, ms(10));
     }
 
     #[test]

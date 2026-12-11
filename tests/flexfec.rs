@@ -697,6 +697,28 @@ mod send {
     }
 
     #[test]
+    fn a_re_offer_that_rejects_the_line_drops_flexfec_and_the_encoder() {
+        let (mut rtc, _) = super::answer(true);
+        let mid: Mid = "0".into();
+        let mut api = rtc.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        assert!(stream.set_fec_encoder(copier(false)));
+
+        // Port 0 outside the BUNDLE group rejects the line.
+        let offer = super::OFFER
+            .replace("a=group:BUNDLE 0\r\n", "a=group:BUNDLE\r\n")
+            .replace("m=video 9 ", "m=video 0 ");
+        let sdp = super::reanswer(&mut rtc, &offer);
+        assert!(sdp.contains("m=video 0 "), "{sdp}");
+        assert!(!sdp.contains("FEC-FR"), "{sdp}");
+        assert_eq!(rtc.media(mid).unwrap().fec_pt(), None);
+        let mut api = rtc.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        assert!(!stream.has_fec_encoder());
+        assert!(!stream.set_fec_encoder(copier(false)));
+    }
+
+    #[test]
     fn closing_says_goodbye_for_the_fec_ssrc() -> Result<(), RtcError> {
         let (mut l, mut r, mid) = pair(None)?;
         let fec = fec_ssrc(&mut l, mid);

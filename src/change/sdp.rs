@@ -1277,6 +1277,8 @@ fn update_media(
         }
         media.mark_stopped();
         media.set_direction(Direction::Inactive);
+        // Nothing is sent on the line, so there is nothing to repair.
+        media.set_fec(None);
         return;
     }
 
