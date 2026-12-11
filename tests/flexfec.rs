@@ -311,6 +311,10 @@ mod send {
         fn deadline(&self) -> Option<Instant> {
             self.due
         }
+
+        fn forget(&mut self) {
+            self.due = None;
+        }
     }
 
     /// R receives video and offers `flexfec-03`; L sends and answers it.
@@ -568,6 +572,7 @@ mod send {
         fn deadline(&self) -> Option<Instant> {
             None
         }
+        fn forget(&mut self) {}
     }
 
     #[test]

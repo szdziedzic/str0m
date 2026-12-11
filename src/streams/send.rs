@@ -540,11 +540,17 @@ impl StreamTx {
     /// call is not answered. After a keyframe those packets are of no use to the receiver, and
     /// repairing a long loss can take longer than the keyframe. The cache settings are kept.
     ///
+    /// FlexFEC repair packets still queued are dropped too, and the encoder is told
+    /// ([`FecEncoder::forget`]), so no repair for those packets goes out ahead of the keyframe.
+    ///
     /// The queue information is refreshed at `now`, so [`StreamTx::queue_info()`] stops
-    /// counting the dropped resends at once rather than at the next pacer update.
+    /// counting the dropped resends and repair at once rather than at the next pacer update.
     pub fn forget_sent_packets(&mut self, now: Instant) {
         self.rtx_cache.clear();
         self.resends.clear();
+        if let Some(fec) = &mut self.fec {
+            fec.forget();
+        }
         if self.queue_info.is_some() {
             self.queue_state(now);
         }
@@ -1860,6 +1866,75 @@ mod test {
             .expect("the packet after");
         stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), later);
         assert_eq!(stream.resends.len(), 1);
+    }
+
+    #[test]
+    fn forgotten_packets_take_their_queued_repair_with_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Emits two payloads per media packet and counts the calls to `forget`.
+        struct Twice(Arc<AtomicUsize>);
+        impl FecEncoder for Twice {
+            fn push(&mut self, _now: Instant, packet: &[u8], emit: &mut dyn FnMut(&[u8])) {
+                emit(&packet[12..]);
+                emit(&packet[12..]);
+            }
+            fn tick(&mut self, _now: Instant, _emit: &mut dyn FnMut(&[u8])) {}
+            fn deadline(&self) -> Option<Instant> {
+                None
+            }
+            fn forget(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let start = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let pt = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .expect("a default codec with RTX")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream =
+            streams.declare_stream_tx(42.into(), Some(44.into()), MidRid("vid".into(), None));
+        stream.set_rtx_cache(100, Duration::from_secs(3), None);
+        stream.set_fec_ssrc(Some(46.into()));
+        stream.set_fec_pt(Some(Pt::from(49)));
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        assert!(stream.set_fec_encoder(Some(Box::new(Twice(forgotten.clone())))));
+
+        // Three media packets out, and their six repair packets queued for the pacer.
+        let mut buf = vec![];
+        for i in 0..3_u64 {
+            let write = RtpWrite::new(pt, i.into(), 0, start, vec![0_u8; 1000]).nackable(true);
+            stream.write_rtp(write);
+            stream.send_queue.handle_timeout(start);
+            let receipt = stream
+                .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                .expect("a media packet");
+            assert_eq!(receipt.header.ssrc, 42.into());
+        }
+        stream.fec.as_mut().unwrap().handle_timeout(start, 0);
+        let at = start + Duration::from_millis(1);
+        stream.queue_state(at);
+        assert_eq!(stream.queue_info().map(|i| i.packet_count()), Some(6));
+
+        let later = at + Duration::from_millis(1);
+        stream.forget_sent_packets(later);
+        let info = stream.queue_info().expect("queue info");
+        assert_eq!((info.byte_size(), info.packet_count()), (0, 0));
+        assert!(
+            stream
+                .poll_packet(later, &exts, None, codecs.params(), &mut buf)
+                .is_none(),
+            "no repair packet is sent"
+        );
+        assert_eq!(stream.fec_sent(), (0, 0));
+        assert_eq!(forgotten.load(Ordering::Relaxed), 1, "the encoder is told");
+        assert!(stream.has_fec_encoder(), "and kept");
     }
 
     #[test]

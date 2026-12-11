@@ -38,6 +38,12 @@ pub trait FecEncoder: Send + Sync + UnwindSafe + RefUnwindSafe {
 
     /// When [`FecEncoder::tick`] has something to do, if anything.
     fn deadline(&self) -> Option<Instant>;
+
+    /// The stream forgot the media packets sent so far
+    /// ([`StreamTx::forget_sent_packets`][crate::rtp::StreamTx::forget_sent_packets]): they will
+    /// not be sent again, so repair that needs them is of no use. Repair packets still queued
+    /// were dropped. The next packet [`FecEncoder::push`] takes should start a new window.
+    fn forget(&mut self);
 }
 
 /// A repair packet waiting to be sent.
@@ -118,6 +124,17 @@ impl FecTx {
     /// sent, or goes out under another SSRC.
     pub(crate) fn reset(&mut self) {
         self.set_encoder(None);
+    }
+
+    /// Drops the queued repair packets and tells the encoder the media sent so far is forgotten.
+    /// The encoder stays.
+    pub(crate) fn forget(&mut self) {
+        while let Some(q) = self.queue.pop_front() {
+            self.free.push(q.payload);
+        }
+        if let Some(encoder) = &mut self.encoder {
+            encoder.forget();
+        }
     }
 
     pub(crate) fn has_encoder(&self) -> bool {
@@ -260,6 +277,8 @@ mod test {
         fn deadline(&self) -> Option<Instant> {
             self.due
         }
+
+        fn forget(&mut self) {}
     }
 
     fn fec(n: usize, len: usize, due: Option<Instant>) -> FecTx {
