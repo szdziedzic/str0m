@@ -15,6 +15,7 @@ use crate::rtp_::ExtensionMap;
 use crate::rtp_::MidRid;
 use crate::rtp_::SRTP_BLOCK_SIZE;
 use crate::rtp_::SRTP_OVERHEAD;
+use crate::sdp::FlexFec;
 use str0m_proto::Id;
 
 use crate::format::PayloadParams;
@@ -108,9 +109,9 @@ pub struct Media {
     /// If this is empty, the m-line is disabled/rejected (port=0 in SDP).
     remote_pts: Vec<Pt>,
 
-    /// The `flexfec-03` payload type the remote offered, when FlexFEC is enabled and we send
-    /// video on this m-line. Set once, with `remote_pts`.
-    fec_pt: Option<Pt>,
+    /// The `flexfec-03` the remote offered, when FlexFEC is enabled and we send video on this
+    /// m-line. Set once, with `remote_pts`.
+    fec: Option<FlexFec>,
 
     /// Set when this m-line has been stopped via
     /// [`SdpApi::stop_media`](crate::change::SdpApi::stop_media) or
@@ -680,13 +681,17 @@ impl Media {
         self.remote_exts = exts;
     }
 
-    pub(crate) fn set_fec_pt(&mut self, pt: Option<Pt>) {
-        self.fec_pt = pt;
+    pub(crate) fn set_fec(&mut self, fec: Option<FlexFec>) {
+        self.fec = fec;
+    }
+
+    pub(crate) fn fec(&self) -> Option<FlexFec> {
+        self.fec
     }
 
     /// The negotiated `flexfec-03` payload type, if repair packets are sent on this m-line.
     pub fn fec_pt(&self) -> Option<Pt> {
-        self.fec_pt
+        self.fec.map(|f| f.pt)
     }
 
     /// The remote PT (payload types) configured for this Media.
@@ -751,7 +756,7 @@ impl Default for Media {
             msid: Msid::random(),
             kind: MediaKind::Video,
             remote_pts: vec![],
-            fec_pt: None,
+            fec: None,
             stopped: false,
             remote_exts: ExtensionMap::empty(),
             remote_created: false,

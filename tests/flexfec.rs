@@ -38,8 +38,17 @@ const OFFER: &str = "\
     ";
 
 fn answer(flexfec: bool) -> (Rtc, String) {
-    let mut rtc = Rtc::builder().enable_flexfec(flexfec).build(Instant::now());
-    let offer = SdpOffer::from_sdp_string(OFFER).expect("offer to parse");
+    answer_to(flexfec, OFFER)
+}
+
+fn answer_to(flexfec: bool, offer: &str) -> (Rtc, String) {
+    let rtc = Rtc::builder().enable_flexfec(flexfec);
+    answer_with(rtc, offer)
+}
+
+fn answer_with(builder: str0m::RtcConfig, offer: &str) -> (Rtc, String) {
+    let mut rtc = builder.build(Instant::now());
+    let offer = SdpOffer::from_sdp_string(offer).expect("offer to parse");
     let answer = rtc
         .sdp_api()
         .accept_offer(offer)
@@ -68,6 +77,7 @@ fn an_offered_flexfec_is_answered_with_a_repair_ssrc() {
         sdp.contains("a=fmtp:49 repair-window=10000000\r\n"),
         "{sdp}"
     );
+    assert!(sdp.contains("a=rtcp-fb:49 transport-cc\r\n"), "{sdp}");
 
     let fid = ssrcs(&sdp, "FID");
     let fec = ssrcs(&sdp, "FEC-FR");
@@ -82,6 +92,47 @@ fn an_offered_flexfec_is_answered_with_a_repair_ssrc() {
     let mut api = rtc.direct_api();
     let stream = api.stream_tx_by_mid(mid, None).unwrap();
     assert_eq!(stream.fec(), Some(fec[1].into()));
+}
+
+#[test]
+fn the_answer_keeps_the_offered_repair_window() {
+    let offer = OFFER.replace("repair-window=10000000", "repair-window=500000");
+    let (_, sdp) = answer_to(true, &offer);
+    assert!(sdp.contains("a=fmtp:49 repair-window=500000\r\n"), "{sdp}");
+}
+
+#[test]
+fn flexfec_offered_without_a_repair_window_is_declined() {
+    let offer = OFFER.replace("a=fmtp:49 repair-window=10000000\r\n", "");
+    let (rtc, sdp) = answer_to(true, &offer);
+    assert!(!sdp.contains("flexfec"), "{sdp}");
+    assert!(!sdp.contains("FEC-FR"), "{sdp}");
+    assert_eq!(rtc.media("0".into()).unwrap().fec_pt(), None);
+}
+
+#[test]
+fn transport_cc_is_answered_for_the_repair_stream_only_when_offered() {
+    let offer = OFFER.replace("a=rtcp-fb:49 transport-cc\r\n", "");
+    let (_, sdp) = answer_to(true, &offer);
+    assert!(sdp.contains("a=rtpmap:49 flexfec-03/90000\r\n"), "{sdp}");
+    assert!(!sdp.contains("a=rtcp-fb:49 transport-cc"), "{sdp}");
+}
+
+#[test]
+fn a_rejected_video_line_gets_no_repair_stream() {
+    // H.264 offered to a peer that has only VP8: no payload type in common.
+    let builder = Rtc::builder()
+        .clear_codecs()
+        .enable_vp8(true)
+        .enable_flexfec(true);
+    let (mut rtc, sdp) = answer_with(builder, OFFER);
+    assert!(!sdp.contains("FEC-FR"), "{sdp}");
+    let mid: Mid = "0".into();
+    assert_eq!(rtc.media(mid).unwrap().fec_pt(), None);
+    let mut api = rtc.direct_api();
+    if let Some(stream) = api.stream_tx_by_mid(mid, None) {
+        assert_eq!(stream.fec(), None);
+    }
 }
 
 #[test]

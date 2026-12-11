@@ -381,9 +381,9 @@ impl MediaLine {
         self.attrs[idx] = dir.into();
     }
 
-    /// The payload type of `flexfec-03` at 90 kHz on this m-line, if it lists one.
-    pub fn flexfec_pt(&self) -> Option<Pt> {
-        self.attrs.iter().find_map(|a| match a {
+    /// The `flexfec-03` at 90 kHz this m-line lists, if it lists one with a `repair-window`.
+    pub fn flexfec(&self) -> Option<FlexFec> {
+        let pt = self.attrs.iter().find_map(|a| match a {
             MediaAttribute::RtpMap { pt, value }
                 if value.codec == Codec::FlexFec03
                     && value.clock_rate == Frequency::NINETY_KHZ
@@ -392,6 +392,24 @@ impl MediaLine {
                 Some(*pt)
             }
             _ => None,
+        })?;
+        let repair_window = self.attrs.iter().find_map(|a| match a {
+            MediaAttribute::Fmtp { pt: p, values } if *p == pt => {
+                values.iter().find_map(|v| match v {
+                    FormatParam::RepairWindow(w) => Some(*w),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })?;
+        let transport_cc = self.attrs.iter().any(|a| {
+            matches!(a, MediaAttribute::RtcpFb { pt: p, value }
+                if *p == pt && value == "transport-cc")
+        });
+        Some(FlexFec {
+            pt,
+            repair_window,
+            transport_cc,
         })
     }
 
@@ -1057,6 +1075,16 @@ pub enum MediaAttribute {
         value: String,
     },
     Unused(String),
+}
+
+/// A `flexfec-03` payload type as an m-line lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlexFec {
+    pub pt: Pt,
+    /// The `repair-window` fmtp, in microseconds.
+    pub repair_window: u32,
+    /// Whether `a=rtcp-fb:<pt> transport-cc` is listed.
+    pub transport_cc: bool,
 }
 
 impl MediaAttribute {
