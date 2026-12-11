@@ -238,9 +238,13 @@ impl SendSideBandwidthEstimator {
         let is_probe_result = probe_result.is_some();
 
         // Update delay controller with the latest probe result
-        let maybe_estimate =
-            self.delay_controller
-                .update(&acked_packets, acked_bitrate, probe_result, now);
+        let maybe_estimate = self.delay_controller.update(
+            &send_records,
+            &acked_packets,
+            acked_bitrate,
+            probe_result,
+            now,
+        );
 
         let Some(delay_estimate) = maybe_estimate else {
             return;
@@ -541,6 +545,163 @@ mod test {
                 bwe.handle_timeout(desired, true, now + Duration::from_secs(second))
                     .is_none()
             );
+        }
+    }
+
+    /// A 6 Mbps sender of 1200-byte packets, with the remote reporting every packet up to the
+    /// last it has received every 62 ms, and the report taking 55 ms back. `path` gives a
+    /// packet's arrival at the remote from its send time, or `None` if the path drops it.
+    /// `observe` sees the estimator every 100 us and returns true to stop.
+    fn simulate_6_mbps(
+        end: Duration,
+        mut path: impl FnMut(Duration) -> Option<Duration>,
+        mut observe: impl FnMut(Duration, &SendSideBandwidthEstimator) -> bool,
+    ) {
+        const SIZE: usize = 1200;
+        let send_every = Duration::from_micros(1600);
+        let report_every = Duration::from_millis(62);
+        let back = Duration::from_millis(55);
+        let tick = Duration::from_micros(100);
+
+        let start = Instant::now();
+        let at = |d: Duration| start + d;
+        let desired = Bitrate::mbps(20);
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(10));
+
+        // (id, sent, arrived at the remote)
+        let mut sent: Vec<(u64, Duration, Option<Duration>)> = vec![];
+        let mut next_send = Duration::ZERO;
+        let mut next_report = report_every;
+        // Reports on their way back: when they reach the sender, and the ids they cover.
+        let mut in_flight: Vec<(Duration, std::ops::Range<usize>)> = vec![];
+        let mut reported = 0;
+        let mut next_timeout = Duration::ZERO;
+
+        let mut t = Duration::ZERO;
+        while t < end {
+            if t >= next_send {
+                sent.push((sent.len() as u64, t, path(t)));
+                next_send += send_every;
+            }
+            if t >= next_report {
+                let last = sent.iter().rposition(|p| p.2.is_some_and(|a| a <= t));
+                if let Some(last) = last.filter(|&l| l >= reported) {
+                    in_flight.push((t + back, reported..last + 1));
+                    reported = last + 1;
+                }
+                next_report += report_every;
+            }
+            while in_flight.first().is_some_and(|r| r.0 <= t) {
+                let (_, ids) = in_flight.remove(0);
+                let records: Vec<_> = sent[ids]
+                    .iter()
+                    .map(|&(id, s, a)| {
+                        TwccSendRecord::test_new(
+                            TwccPacketId::new(id),
+                            at(s),
+                            SIZE,
+                            at(t),
+                            a.map(at),
+                        )
+                    })
+                    .collect();
+                bwe.update(records.iter(), at(t));
+            }
+            if t >= next_timeout {
+                bwe.handle_timeout(desired, false, at(t));
+                next_timeout = t + Duration::from_millis(25);
+            }
+            if observe(t, &bwe) {
+                return;
+            }
+            t += tick;
+        }
+    }
+
+    /// A path that carries 6 Mbps steps down to 1.5 Mbps behind a 200 ms tail-drop queue, at a
+    /// 110 ms round trip. The first decrease after the step is to under the path's new capacity:
+    /// it is taken from the rate at which the remote received, not from the acknowledged bitrate,
+    /// which still reads the old rate.
+    #[test]
+    fn first_decrease_after_a_step_down_is_under_the_new_capacity() {
+        let one_way = Duration::from_millis(55);
+        let step_at = Duration::from_secs(10);
+        let after_step = Duration::from_micros(6400); // 1200 bytes at 1.5 Mbps
+        let max_queue = Duration::from_millis(200);
+
+        let mut queue_free_at = Duration::ZERO;
+        let path = |t: Duration| {
+            if t < step_at {
+                return Some(t + one_way);
+            }
+            let free = queue_free_at.max(t);
+            (free - t <= max_queue).then(|| {
+                queue_free_at = free + after_step;
+                queue_free_at + one_way
+            })
+        };
+
+        let mut before_step = None;
+        let mut first_cut = None;
+        simulate_6_mbps(Duration::from_secs(12), path, |t, bwe| {
+            let estimate = bwe.last_estimate().unwrap();
+            if t < step_at {
+                before_step = Some(estimate);
+            } else if estimate.as_f64() < before_step.unwrap().as_f64() * 0.9 {
+                first_cut = Some(estimate);
+                return true;
+            }
+            false
+        });
+
+        let before_step = before_step.unwrap();
+        let first_cut = first_cut.expect("the estimate never fell after the step");
+        assert!(
+            before_step > Bitrate::mbps(6),
+            "estimate before the step: {before_step}"
+        );
+        assert!(
+            first_cut <= Bitrate::kbps(1500),
+            "first decrease after the step: {first_cut}"
+        );
+    }
+
+    /// The same sender on a path with no capacity limit whose delay moves +-30 ms in straight
+    /// lines between targets drawn every 100 ms, as the bench's relay draws jitter. Packets then
+    /// arrive at no less than 1 / (1 + 0.6) of the rate they were sent, so the delay controller
+    /// never has a received rate to decrease from.
+    #[test]
+    fn drifting_delay_never_gives_a_received_rate() {
+        for seed in 1..=20u64 {
+            // xorshift64*, for targets in [-30, 30] ms.
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut target = move || {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+                (r as f64 / (1u64 << 53) as f64) * 60.0 - 30.0
+            };
+            let tau = 100.0;
+            let (mut from, mut to) = (target(), target());
+            let mut segment = 0u64;
+            let path = |t: Duration| {
+                let ms = t.as_secs_f64() * 1000.0;
+                while ms >= (segment + 1) as f64 * tau {
+                    segment += 1;
+                    from = to;
+                    to = target();
+                }
+                let along = (ms - segment as f64 * tau) / tau;
+                let offset = from + (to - from) * along;
+                Some(t + Duration::from_secs_f64((55.0 + 30.0 + offset) / 1000.0))
+            };
+
+            simulate_6_mbps(Duration::from_secs(10), path, |t, bwe| {
+                let rate = bwe.delay_controller.received_rate();
+                assert_eq!(rate, None, "seed {seed}: a received rate at {t:?}");
+                false
+            });
         }
     }
 

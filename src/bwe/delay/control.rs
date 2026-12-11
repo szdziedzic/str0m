@@ -5,8 +5,9 @@ use super::super::macros::{log_bitrate_estimate, log_delay_variation};
 use super::super::{AckedPacket, BandwidthUsage};
 use super::arrival_group::ArrivalGroupAccumulator;
 use super::rate_control::RateControl;
+use super::received_rate::ReceivedRate;
 use super::trendline::TrendlineEstimator;
-use crate::rtp_::Bitrate;
+use crate::rtp_::{Bitrate, TwccSendRecord};
 use crate::util::{MovingAverage, already_happened};
 
 const MAX_RTT_HISTORY_WINDOW: usize = 32;
@@ -32,6 +33,8 @@ pub struct DelayController {
     smoothed_rtt: MovingAverage,
     /// History of the max RTT derived for each TWCC report (kept for fallback).
     max_rtt_history: VecDeque<Duration>,
+    /// The rate the remote receives at while a queue on the path overflows.
+    received_rate: ReceivedRate,
 
     /// The next time we should poll.
     next_timeout: Instant,
@@ -48,20 +51,24 @@ impl DelayController {
             last_estimate: Some(initial_bitrate),
             smoothed_rtt: MovingAverage::new(RTT_SMOOTHING_FACTOR),
             max_rtt_history: VecDeque::default(),
+            received_rate: ReceivedRate::default(),
             next_timeout: already_happened(),
             last_twcc_report: already_happened(),
         }
     }
 
-    /// Record a packet from a TWCC report.
+    /// Record a TWCC report: `records` are all its packets, received and lost, and `acked` the
+    /// received ones in order of receive time.
     pub fn update(
         &mut self,
+        records: &[&TwccSendRecord],
         acked: &[AckedPacket],
         acked_bitrate: Option<Bitrate>,
         probe_bitrate: Option<Bitrate>,
         now: Instant,
     ) -> Option<Bitrate> {
         let mut max_rtt = None;
+        self.received_rate.update(records);
 
         for acked_packet in acked {
             max_rtt = max_rtt.max(Some(acked_packet.rtt()));
@@ -139,6 +146,12 @@ impl DelayController {
         self.last_estimate
     }
 
+    /// The rate the last report gave the remote receiving at, if it showed a queue overflowing.
+    #[cfg(test)]
+    pub fn received_rate(&self) -> Option<Bitrate> {
+        self.received_rate.rate()
+    }
+
     /// Whether the delay-based detector currently signals overuse.
     ///
     /// This is useful for gating behaviors (like probing) that would otherwise
@@ -199,7 +212,15 @@ impl DelayController {
             let estimated_rate = self.rate_control.estimated_bitrate();
             log_bitrate_estimate!(estimated_rate.as_f64());
             self.last_estimate = Some(estimated_rate);
-        } else if let Some(observed_bitrate) = observed_bitrate {
+        } else if let Some(mut observed_bitrate) = observed_bitrate {
+            // On overuse after the path's capacity steps down, decrease from the rate the remote
+            // receives at rather than from the acknowledged bitrate, which still reads the old
+            // rate. This also stands in for it in the rate control's other uses on overuse.
+            if hypothesis == BandwidthUsage::Overuse {
+                if let Some(received) = self.received_rate.rate() {
+                    observed_bitrate = observed_bitrate.min(received);
+                }
+            }
             // No probe result, apply normal delay-based rate control
             self.rate_control
                 .update(hypothesis.into(), observed_bitrate, mean_max_rtt, now);
