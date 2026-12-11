@@ -10,14 +10,22 @@ use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::time::Instant;
 
+use crate::io::DATAGRAM_MAX_PACKET_SIZE;
 use crate::pacer::{QueuePriority, QueueSnapshot};
 use crate::rtp_::{Pt, SeqNo, Ssrc};
+
+/// The largest repair payload str0m sends. A repair packet's RTP header is at most 28 bytes: 12
+/// fixed, and the transport-wide sequence number and send time in a two-byte extension block.
+pub const FEC_MAX_PAYLOAD: usize = DATAGRAM_MAX_PACKET_SIZE - 28;
 
 /// Makes repair packets from the media packets of one send stream.
 ///
 /// Installed with [`StreamTx::set_fec_encoder`][crate::rtp::StreamTx::set_fec_encoder] on a
 /// stream that has a FlexFEC SSRC (see
 /// [`CodecConfig::enable_flexfec`][crate::format::CodecConfig::enable_flexfec]).
+///
+/// A payload longer than [`FEC_MAX_PAYLOAD`] bytes is dropped with a warning. Payloads should
+/// also fit the path's MTU with the media: about 1,200 bytes.
 pub trait FecEncoder: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// Takes a media packet of the stream as it is sent: a whole RTP packet, header extensions
     /// included, before SRTP. Retransmissions and padding are not passed. `emit` takes the
@@ -97,6 +105,12 @@ impl FecTx {
         }
     }
 
+    /// Drops the encoder and the repair packets it queued: the media they cover will not be
+    /// sent, or goes out under another SSRC.
+    pub(crate) fn reset(&mut self) {
+        self.set_encoder(None);
+    }
+
     pub(crate) fn has_encoder(&self) -> bool {
         self.encoder.is_some()
     }
@@ -166,6 +180,8 @@ impl FecTx {
     }
 
     pub(crate) fn queue_state(&self, now: Instant) -> Option<QueueSnapshot> {
+        // Without a payload type nothing can be sent, so nothing is queued for the pacer.
+        self.pt?;
         let mut seen = self
             .queue
             .iter()
@@ -190,6 +206,13 @@ impl FecTx {
 }
 
 fn enqueue(queue: &mut VecDeque<Queued>, free: &mut Vec<Vec<u8>>, payload: &[u8], timestamp: u32) {
+    if payload.len() > FEC_MAX_PAYLOAD {
+        warn!(
+            "Drop FlexFEC repair payload of {} bytes, over {FEC_MAX_PAYLOAD}",
+            payload.len()
+        );
+        return;
+    }
     let mut buf = free.pop().unwrap_or_default();
     buf.clear();
     buf.extend_from_slice(payload);

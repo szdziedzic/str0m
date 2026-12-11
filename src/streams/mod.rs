@@ -18,7 +18,7 @@ use crate::rtp_::{MediaTime, SenderInfo};
 use crate::rtp_::{Mid, Rid, SeqNo};
 use crate::util::already_happened;
 
-pub use self::fec::FecEncoder;
+pub use self::fec::{FEC_MAX_PAYLOAD, FecEncoder};
 pub use self::receive::StreamRx;
 pub use self::send::{RtpWrite, StreamTx, StreamTxQueueInfo};
 

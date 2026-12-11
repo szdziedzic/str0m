@@ -160,7 +160,8 @@ mod send {
     use str0m::change::{SdpAnswer, SdpOffer};
     use str0m::format::Codec;
     use str0m::media::{Direction, MediaKind, MediaTime, Mid};
-    use str0m::rtp::{FecEncoder, RawPacket, RtpHeader, Ssrc};
+    use str0m::rtp::rtcp::Rtcp;
+    use str0m::rtp::{FEC_MAX_PAYLOAD, FecEncoder, RawPacket, RtpHeader, Ssrc};
     use str0m::{Event, Rtc, RtcError};
     use tracing::info_span;
 
@@ -323,11 +324,19 @@ mod send {
                 h.ext_vals.transport_cc.is_some(),
                 "counted by transport feedback"
             );
+            assert!(
+                h.ext_vals.abs_send_time.is_some(),
+                "send time written where negotiated"
+            );
             if i < media.len() {
                 assert_eq!(
                     &b[h.header_len..],
                     &media[i].1[12..],
                     "the packet as sent, after its fixed header"
+                );
+                assert_eq!(
+                    h.timestamp, media[i].0.timestamp,
+                    "the timestamp of the media packet it was made after"
                 );
             }
         }
@@ -390,6 +399,84 @@ mod send {
                 .fec_sent(),
             (0, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stream_that_stops_sending_drops_its_encoder_and_queued_repair() -> Result<(), RtcError> {
+        let (mut l, mut r, mid) = pair(None)?;
+        let fec = fec_ssrc(&mut l, mid);
+        l.direct_api()
+            .stream_tx_by_mid(mid, None)
+            .unwrap()
+            .set_fec_encoder(copier(true));
+        // The timer's repair packet is due 50 ms after the last frame; stop before it.
+        send(&mut l, &mut r, mid, 3, 3000, Duration::ZERO)?;
+        l.sdp_api().stop_media(mid);
+        let until = l.last + Duration::from_millis(500);
+        let mut after = 0;
+        while l.last < until {
+            progress(&mut l, &mut r)?;
+            for (_, e) in l.events.drain(..) {
+                if let Some(RawPacket::RtpTx(h, _)) = e.as_raw_packet() {
+                    after += (h.ssrc == fec) as usize;
+                }
+            }
+        }
+        assert_eq!(after, 0, "repair packets sent after the stream stopped");
+        let mut api = l.direct_api();
+        assert!(!api.stream_tx_by_mid(mid, None).unwrap().has_fec_encoder());
+        Ok(())
+    }
+
+    /// Emits one payload of `size` bytes per media packet.
+    struct Sized(usize);
+
+    impl FecEncoder for Sized {
+        fn push(&mut self, _now: Instant, _packet: &[u8], emit: &mut dyn FnMut(&[u8])) {
+            emit(&vec![9; self.0]);
+        }
+        fn tick(&mut self, _now: Instant, _emit: &mut dyn FnMut(&[u8])) {}
+        fn deadline(&self) -> Option<Instant> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_repair_payload_over_the_limit_is_dropped() -> Result<(), RtcError> {
+        for (size, sent) in [(FEC_MAX_PAYLOAD + 1, false), (FEC_MAX_PAYLOAD, true)] {
+            let (mut l, mut r, mid) = pair(None)?;
+            let fec = fec_ssrc(&mut l, mid);
+            l.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .set_fec_encoder(Some(Box::new(Sized(size))));
+            let packets = send(&mut l, &mut r, mid, 2, 3000, Duration::from_millis(100))?;
+            let repair = packets.iter().filter(|(h, _)| h.ssrc == fec).count();
+            assert_eq!(repair > 0, sent, "{size} bytes");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closing_says_goodbye_for_the_fec_ssrc() -> Result<(), RtcError> {
+        let (mut l, mut r, mid) = pair(None)?;
+        let fec = fec_ssrc(&mut l, mid);
+        l.rtc.close()?;
+        let mut bye = false;
+        for _ in 0..200 {
+            if bye || !l.rtc.is_alive() {
+                break;
+            }
+            progress(&mut l, &mut r)?;
+            bye |= l.events.iter().any(|(_, e)| {
+                matches!(
+                    e.as_raw_packet(),
+                    Some(RawPacket::RtcpTx(Rtcp::Goodbye(g))) if g.reports.iter().any(|s| *s == fec)
+                )
+            });
+        }
+        assert!(bye, "no RTCP BYE named the FEC SSRC");
         Ok(())
     }
 

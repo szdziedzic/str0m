@@ -440,6 +440,9 @@ impl StreamTx {
     /// `None`. Without one, nothing is sent on the FlexFEC SSRC. Repair packets still queued
     /// from an earlier encoder are dropped.
     ///
+    /// The encoder is removed with its queue when the stream stops sending or changes SSRC;
+    /// [`StreamTx::has_fec_encoder`] then says false.
+    ///
     /// Returns false, and installs nothing, when the stream has no FlexFEC SSRC.
     pub fn set_fec_encoder(&mut self, encoder: Option<Box<dyn FecEncoder>>) -> bool {
         let Some(fec) = &mut self.fec else {
@@ -1437,6 +1440,9 @@ impl StreamTx {
     }
 
     pub(crate) fn reset_buffers(&mut self) {
+        if let Some(fec) = &mut self.fec {
+            fec.reset();
+        }
         self.send_queue.clear();
         self.queue_info = None;
         self.rtx_cache.clear();
