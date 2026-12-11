@@ -427,13 +427,23 @@ impl StreamTx {
         self.rtx
     }
 
-    /// The SSRC of the FlexFEC repair stream, if one was negotiated.
+    /// The SSRC of the FlexFEC repair stream, made the first time FlexFEC is negotiated. It is
+    /// kept when a later negotiation drops FlexFEC; [`Media::fec_pt`][crate::media::Media::fec_pt]
+    /// says whether FlexFEC is negotiated now.
     pub fn fec(&self) -> Option<Ssrc> {
         self.fec.as_ref().map(|f| f.ssrc())
     }
 
     pub(crate) fn set_fec_ssrc(&mut self, fec: Option<Ssrc>) {
         self.fec = fec.map(FecTx::new);
+    }
+
+    /// The FlexFEC payload type of the latest negotiation. `None` drops the encoder and what it
+    /// queued; the repair SSRC is kept for a later negotiation.
+    pub(crate) fn set_fec_pt(&mut self, pt: Option<Pt>) {
+        if let Some(fec) = &mut self.fec {
+            fec.set_pt(pt);
+        }
     }
 
     /// Installs the encoder that makes this stream's repair packets, or removes it with
@@ -443,11 +453,17 @@ impl StreamTx {
     /// The encoder is removed with its queue when the stream stops sending or changes SSRC;
     /// [`StreamTx::has_fec_encoder`] then says false.
     ///
-    /// Returns false, and installs nothing, when the stream has no FlexFEC SSRC.
+    /// The encoder is also removed when a later negotiation drops FlexFEC.
+    ///
+    /// Returns false, and installs nothing, when the stream has no FlexFEC SSRC or the latest
+    /// negotiation did not agree on FlexFEC.
     pub fn set_fec_encoder(&mut self, encoder: Option<Box<dyn FecEncoder>>) -> bool {
         let Some(fec) = &mut self.fec else {
             return false;
         };
+        if encoder.is_some() && !fec.has_pt() {
+            return false;
+        }
         fec.set_encoder(encoder);
         true
     }
@@ -1427,9 +1443,6 @@ impl StreamTx {
     fn on_first_timeout(&mut self, media: &Media, config: &CodecConfig) {
         // Always set on first timeout.
         self.kind = Some(media.kind());
-        if let Some(fec) = &mut self.fec {
-            fec.set_pt(media.fec_pt());
-        }
         self.cname = Some(media.cname().to_string());
 
         // Set on first timeout, if not set already by configuration.

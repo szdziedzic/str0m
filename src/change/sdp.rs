@@ -1008,14 +1008,33 @@ fn ensure_stream_tx(session: &mut Session) {
             };
 
             stream.set_rtx_cache(size, DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP);
+        }
+    }
 
-            // Allocated once the main and RTX SSRCs are registered, so it is neither of them.
-            if media.fec_pt().is_some() {
-                let fec = session.streams.new_ssrc();
-                if let Some(stream) = session.streams.stream_tx_by_midrid(midrid) {
-                    stream.set_fec_ssrc(Some(fec));
-                }
+    // FlexFEC follows every negotiation. A send stream gets its repair SSRC the first time
+    // FlexFEC is negotiated for its m-line, after its main and RTX SSRCs are registered, and
+    // keeps it. The payload type is the latest negotiation's; without one the encoder is dropped.
+    for media in &session.medias {
+        let mid = media.mid();
+        let pt = media.fec_pt();
+        let unrepaired: Vec<Ssrc> = if pt.is_some() {
+            session
+                .streams
+                .streams_tx_by_mid(mid)
+                .filter(|s| s.fec().is_none())
+                .map(|s| s.ssrc())
+                .collect()
+        } else {
+            vec![]
+        };
+        for ssrc in unrepaired {
+            let fec = session.streams.new_ssrc();
+            if let Some(stream) = session.streams.stream_tx(&ssrc) {
+                stream.set_fec_ssrc(Some(fec));
             }
+        }
+        for stream in session.streams.streams_tx_by_mid(mid) {
+            stream.set_fec_pt(pt);
         }
     }
 }
@@ -1311,15 +1330,18 @@ fn update_media(
         .collect();
     let already_negotiated = !media.remote_pts().is_empty();
     media.set_remote_pts(pts);
-    // A rejected m-line, with no payload type in common, sends nothing to repair.
-    if !already_negotiated
-        && config.flexfec_enabled()
+    // FlexFEC is what this negotiation says, not the first one. A rejected m-line, with no
+    // payload type in common, sends nothing to repair.
+    let fec = if config.flexfec_enabled()
         && media.kind().is_video()
         && new_dir.is_sending()
         && !media.remote_pts().is_empty()
     {
-        media.set_fec(m.flexfec());
-    }
+        m.flexfec()
+    } else {
+        None
+    };
+    media.set_fec(fec);
 
     let mut remote_extmap = ExtensionMap::empty();
     for (id, ext) in m.extmaps().into_iter() {

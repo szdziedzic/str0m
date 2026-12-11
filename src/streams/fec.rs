@@ -92,8 +92,17 @@ impl FecTx {
         self.ssrc
     }
 
+    /// The payload type FlexFEC was last negotiated with. Without one nothing can be sent, so the
+    /// encoder and its queue are dropped.
     pub(crate) fn set_pt(&mut self, pt: Option<Pt>) {
         self.pt = pt;
+        if pt.is_none() {
+            self.set_encoder(None);
+        }
+    }
+
+    pub(crate) fn has_pt(&self) -> bool {
+        self.pt.is_some()
     }
 
     /// Replaces the encoder. Repair packets still queued are dropped: they were made by the
@@ -299,6 +308,29 @@ mod test {
         let (payload, timestamp, _, _) = fec.peek().unwrap();
         assert_eq!((payload, timestamp), (&[9u8, 9, 9][..], 1234));
         assert_eq!(fec.deadline(), None);
+    }
+
+    #[test]
+    fn without_a_payload_type_nothing_is_offered_to_the_pacer() {
+        let now = Instant::now();
+        let mut fec = fec(2, 100, None);
+        fec.on_media_sent(now, &[1; 20], 0);
+        fec.handle_timeout(now, 0);
+        fec.pt = None;
+        assert!(fec.queue_state(now).is_none());
+        assert!(fec.peek().is_none());
+    }
+
+    #[test]
+    fn a_negotiation_without_flexfec_drops_the_encoder_and_its_queue() {
+        let now = Instant::now();
+        let mut fec = fec(2, 100, None);
+        fec.on_media_sent(now, &[1; 20], 0);
+        fec.handle_timeout(now, 0);
+        fec.set_pt(None);
+        assert!(!fec.has_encoder());
+        fec.set_pt(Some(Pt::from(49)));
+        assert!(fec.peek().is_none(), "the queue went with the encoder");
     }
 
     #[test]

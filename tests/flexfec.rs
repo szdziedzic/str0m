@@ -152,6 +152,123 @@ fn flexfec_is_not_answered_unless_enabled() {
     assert_eq!(api.stream_tx_by_mid(mid, None).unwrap().fec(), None);
 }
 
+/// Accepts `offer` on an `Rtc` that has already answered one, and returns the new answer.
+fn reanswer(rtc: &mut Rtc, offer: &str) -> String {
+    let offer = SdpOffer::from_sdp_string(offer).expect("offer to parse");
+    let answer = rtc
+        .sdp_api()
+        .accept_offer(offer)
+        .expect("offer to be accepted");
+    answer.to_sdp_string()
+}
+
+/// [`OFFER`] without `flexfec-03`.
+fn offer_without_flexfec() -> String {
+    OFFER
+        .replace("SAVPF 102 103 49", "SAVPF 102 103")
+        .replace("a=rtpmap:49 flexfec-03/90000\r\n", "")
+        .replace("a=rtcp-fb:49 goog-remb\r\n", "")
+        .replace("a=rtcp-fb:49 transport-cc\r\n", "")
+        .replace("a=fmtp:49 repair-window=10000000\r\n", "")
+}
+
+#[test]
+fn a_re_offer_that_drops_flexfec_is_answered_without_it_and_keeps_the_repair_ssrc() {
+    let (mut rtc, sdp) = answer(true);
+    let repair = ssrcs(&sdp, "FEC-FR")[1];
+    let mid: Mid = "0".into();
+
+    let sdp = reanswer(&mut rtc, &offer_without_flexfec());
+    assert!(!sdp.contains("flexfec"), "{sdp}");
+    assert!(!sdp.contains("FEC-FR"), "{sdp}");
+    assert_eq!(rtc.media(mid).unwrap().fec_pt(), None);
+
+    // FlexFEC offered again is answered with the repair SSRC of the first answer.
+    let offer = OFFER.replace("repair-window=10000000", "repair-window=300000");
+    let sdp = reanswer(&mut rtc, &offer);
+    assert_eq!(ssrcs(&sdp, "FEC-FR")[1], repair);
+    assert!(sdp.contains("a=fmtp:49 repair-window=300000\r\n"), "{sdp}");
+    assert_eq!(rtc.media(mid).unwrap().fec_pt(), Some(49.into()));
+}
+
+#[test]
+fn a_re_offer_is_answered_with_its_own_repair_window() {
+    let (mut rtc, _) = answer(true);
+    let offer = OFFER.replace("repair-window=10000000", "repair-window=300000");
+    let sdp = reanswer(&mut rtc, &offer);
+    assert!(sdp.contains("a=fmtp:49 repair-window=300000\r\n"), "{sdp}");
+    assert!(!sdp.contains("repair-window=10000000"), "{sdp}");
+}
+
+#[test]
+fn flexfec_first_offered_in_a_re_offer_is_answered() {
+    let (mut rtc, sdp) = answer_to(true, &offer_without_flexfec());
+    let main = ssrcs(&sdp, "FID")[0];
+    let sdp = reanswer(&mut rtc, OFFER);
+    let fec = ssrcs(&sdp, "FEC-FR");
+    assert_eq!(
+        fec[0], main,
+        "the stream already sending gets the repair SSRC"
+    );
+    let mut api = rtc.direct_api();
+    let stream = api.stream_tx_by_mid("0".into(), None).unwrap();
+    assert_eq!(stream.fec(), Some(fec[1].into()));
+}
+
+#[test]
+fn a_line_first_inactive_gets_flexfec_once_it_receives() {
+    let (mut rtc, sdp) = answer_to(true, &OFFER.replace("a=recvonly", "a=inactive"));
+    assert!(!sdp.contains("FEC-FR"), "{sdp}");
+    let sdp = reanswer(&mut rtc, OFFER);
+    assert_eq!(ssrcs(&sdp, "FEC-FR").len(), 2, "{sdp}");
+    let mid: Mid = "0".into();
+    assert_eq!(rtc.media(mid).unwrap().fec_pt(), Some(49.into()));
+}
+
+#[test]
+fn flexfec_is_declined_on_a_line_that_cannot_send_it() {
+    let cases = [
+        // Not at the 90 kHz clock FlexFEC-03 requires.
+        OFFER.replace("flexfec-03/90000", "flexfec-03/48000"),
+        // Described, but not a payload type of the m-line.
+        OFFER.replace("SAVPF 102 103 49", "SAVPF 102 103"),
+        // The offerer sends; this side only receives.
+        OFFER.replace("a=recvonly", "a=sendonly"),
+    ];
+    for offer in cases {
+        let (rtc, sdp) = answer_to(true, &offer);
+        assert!(sdp.contains("a=rtpmap:102 H264/90000"), "{sdp}");
+        assert!(!sdp.contains("FEC-FR"), "{sdp}");
+        assert_eq!(rtc.media("0".into()).unwrap().fec_pt(), None, "{offer}");
+    }
+}
+
+#[test]
+fn flexfec_is_not_answered_on_an_audio_line() {
+    let offer = OFFER
+        .replace(
+            "m=video 9 UDP/TLS/RTP/SAVPF 102 103 49",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111 49",
+        )
+        .replace(
+            "a=rtpmap:102 H264/90000\r\n\
+             a=rtcp-fb:102 nack\r\n\
+             a=rtcp-fb:102 transport-cc\r\n\
+             a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+             a=rtpmap:103 rtx/90000\r\n\
+             a=fmtp:103 apt=102\r\n",
+            "a=rtpmap:111 opus/48000/2\r\n",
+        );
+    assert!(
+        offer.contains("m=audio") && !offer.contains("H264"),
+        "{offer}"
+    );
+    let (rtc, sdp) = answer_to(true, &offer);
+    assert!(sdp.contains("a=rtpmap:111 opus/48000/2"), "{sdp}");
+    assert!(!sdp.contains("flexfec"), "{sdp}");
+    assert_eq!(rtc.media("0".into()).unwrap().fec_pt(), None);
+}
+
 mod send {
     use std::net::Ipv4Addr;
     use std::time::{Duration, Instant};
@@ -167,21 +284,23 @@ mod send {
 
     use super::common::{TestRtc, init_crypto_default, init_log, progress};
 
-    /// Emits a copy of each media packet after its fixed header. With `timer`, also one 4-byte
-    /// payload 50 ms after the last packet.
+    /// Emits a copy of each media packet after its fixed header. With a `timer`, also one 4-byte
+    /// payload that long after the last packet.
     struct Copier {
-        timer: bool,
+        timer: Option<Duration>,
         due: Option<Instant>,
     }
 
+    /// A [`Copier`], with a timer of 50 ms if `timer`.
     fn copier(timer: bool) -> Option<Box<dyn FecEncoder>> {
+        let timer = timer.then_some(Duration::from_millis(50));
         Some(Box::new(Copier { timer, due: None }))
     }
 
     impl FecEncoder for Copier {
         fn push(&mut self, now: Instant, packet: &[u8], emit: &mut dyn FnMut(&[u8])) {
             emit(&packet[12..]);
-            self.due = self.timer.then(|| now + Duration::from_millis(50));
+            self.due = self.timer.map(|t| now + t);
         }
 
         fn tick(&mut self, _now: Instant, emit: &mut dyn FnMut(&[u8])) {
@@ -196,6 +315,14 @@ mod send {
 
     /// R receives video and offers `flexfec-03`; L sends and answers it.
     fn pair(estimate: Option<Bitrate>) -> Result<(TestRtc, TestRtc, Mid), RtcError> {
+        pair_with(estimate, |sdp| sdp)
+    }
+
+    /// [`pair`], with R's offer passed through `rewrite` after `flexfec-03` is added.
+    fn pair_with(
+        estimate: Option<Bitrate>,
+        rewrite: fn(String) -> String,
+    ) -> Result<(TestRtc, TestRtc, Mid), RtcError> {
         init_log();
         init_crypto_default();
         let now = Instant::now();
@@ -224,6 +351,7 @@ mod send {
             &format!("a=mid:{mid}\r\n"),
             &format!("a=mid:{mid}\r\na=rtpmap:49 flexfec-03/90000\r\na=fmtp:49 repair-window=10000000\r\n"),
         );
+        let sdp = rewrite(sdp);
         let answer = l
             .sdp_api()
             .accept_offer(SdpOffer::from_sdp_string(&sdp).unwrap())?;
@@ -456,6 +584,111 @@ mod send {
             assert_eq!(repair > 0, sent, "{size} bytes");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_repair_payload_at_the_limit_fits_behind_two_byte_header_extensions() -> Result<(), RtcError>
+    {
+        // An extension id over 14 puts every header extension block in the two-byte form.
+        let (mut l, mut r, mid) = pair_with(None, |sdp| {
+            let line = sdp
+                .lines()
+                .find(|l| l.starts_with("a=extmap:") && l.contains("abs-send-time"))
+                .expect("abs-send-time offered")
+                .to_string();
+            let uri = line.split_once(' ').unwrap().1;
+            sdp.replace(&line, &format!("a=extmap:15 {uri}"))
+        })?;
+        let fec = fec_ssrc(&mut l, mid);
+        l.direct_api()
+            .stream_tx_by_mid(mid, None)
+            .unwrap()
+            .set_fec_encoder(Some(Box::new(Sized(FEC_MAX_PAYLOAD))));
+        let packets = send(&mut l, &mut r, mid, 2, 3000, Duration::from_millis(100))?;
+        let repair: Vec<_> = packets.iter().filter(|(h, _)| h.ssrc == fec).collect();
+        assert!(!repair.is_empty());
+        for (h, b) in repair {
+            assert_eq!(
+                h.header_len, 28,
+                "12 fixed bytes and a two-byte extension block"
+            );
+            assert_eq!(b.len() - h.header_len, FEC_MAX_PAYLOAD);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_encoder_timer_wakes_the_sender_at_its_deadline() -> Result<(), RtcError> {
+        let (mut l, mut r, mid) = pair(None)?;
+        let fec = fec_ssrc(&mut l, mid);
+        let main = l.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc();
+        // Off the 10 ms steps the rest of the session wakes the sender at.
+        let timer = Duration::from_millis(37);
+        let encoder = Copier {
+            timer: Some(timer),
+            due: None,
+        };
+        l.direct_api()
+            .stream_tx_by_mid(mid, None)
+            .unwrap()
+            .set_fec_encoder(Some(Box::new(encoder)));
+        let pt = l
+            .codec_config()
+            .find(|p| {
+                p.spec().codec == Codec::H264 && p.spec().format.packetization_mode == Some(1)
+            })
+            .unwrap()
+            .pt();
+        let mut frame = vec![0, 0, 0, 1, 0x65];
+        frame.resize(3000, 7);
+        let at = l.last;
+        l.writer(mid)
+            .unwrap()
+            .write(pt, at, MediaTime::ZERO, frame)?;
+        let mut last_media = None;
+        let mut tick = None;
+        let until = l.last + Duration::from_secs(1);
+        while tick.is_none() && l.last < until {
+            progress(&mut l, &mut r)?;
+            for (t, e) in l.events.drain(..) {
+                if let Some(RawPacket::RtpTx(h, b)) = e.as_raw_packet() {
+                    if h.ssrc == main {
+                        last_media = Some(t);
+                    } else if h.ssrc == fec && b.len() - h.header_len == 4 {
+                        tick = Some(t);
+                    }
+                }
+            }
+        }
+        let tick = tick.expect("the timer's repair packet");
+        let last_media = last_media.expect("the frame's media packets");
+        assert_eq!(tick - last_media, timer);
+        Ok(())
+    }
+
+    #[test]
+    fn a_re_offer_that_drops_flexfec_drops_the_encoder_and_refuses_another() {
+        let (mut rtc, _) = super::answer(true);
+        let mid: Mid = "0".into();
+        let mut api = rtc.direct_api();
+        assert!(
+            api.stream_tx_by_mid(mid, None)
+                .unwrap()
+                .set_fec_encoder(copier(false))
+        );
+
+        super::reanswer(&mut rtc, &super::offer_without_flexfec());
+        let mut api = rtc.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        assert!(stream.fec().is_some(), "the repair SSRC is kept");
+        assert!(!stream.has_fec_encoder());
+        assert!(!stream.set_fec_encoder(copier(false)));
+        assert!(!stream.has_fec_encoder());
+
+        super::reanswer(&mut rtc, super::OFFER);
+        let mut api = rtc.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        assert!(stream.set_fec_encoder(copier(false)));
     }
 
     #[test]
