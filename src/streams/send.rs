@@ -91,6 +91,9 @@ pub struct StreamTx {
     /// Identifier of a resend (RTX) stream. If we are doing resends.
     rtx: Option<Ssrc>,
 
+    /// Identifier of the FlexFEC repair stream, if one was negotiated.
+    fec: Option<Ssrc>,
+
     /// The Media mid and rid this stream belongs to.
     midrid: MidRid,
 
@@ -365,6 +368,7 @@ impl StreamTx {
         StreamTx {
             ssrc,
             rtx,
+            fec: None,
             midrid,
             kind: None,
             cname: None,
@@ -420,6 +424,15 @@ impl StreamTx {
     /// The resend (RTX) SSRC of this encoded stream.
     pub fn rtx(&self) -> Option<Ssrc> {
         self.rtx
+    }
+
+    /// The SSRC of the FlexFEC repair stream, if one was negotiated.
+    pub fn fec(&self) -> Option<Ssrc> {
+        self.fec
+    }
+
+    pub(crate) fn set_fec_ssrc(&mut self, fec: Option<Ssrc>) {
+        self.fec = fec;
     }
 
     /// Mid for this stream.

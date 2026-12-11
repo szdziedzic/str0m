@@ -222,6 +222,7 @@ impl FormatParams {
             AmrWbUnsupported => {}
             Apt(_) => {}
             Red(_) => {}
+            RepairWindow(_) => {}
             Unknown => {}
         }
     }

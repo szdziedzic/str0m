@@ -76,6 +76,8 @@ pub struct CodecConfig {
     /// RFC 2198 RED send-side redundancy pattern: how many packets back each redundant level
     /// carries. Empty means the default single level `[1]` (see [`Self::red_distances`]).
     red_distances: Box<[u32]>,
+    /// Answer an offered `flexfec-03` on video m-lines with a FlexFEC send SSRC.
+    flexfec: bool,
 }
 
 impl CodecConfig {
@@ -106,6 +108,21 @@ impl CodecConfig {
         c.enable_av1(true);
 
         c
+    }
+
+    /// Answer a `flexfec-03` payload type offered on a video m-line we send on.
+    ///
+    /// The answer keeps the payload type and declares a third send SSRC for the stream in an
+    /// `a=ssrc-group:FEC-FR` with the main one. Repair packets are made by the
+    /// [`FecEncoder`][crate::rtp::FecEncoder] installed on the stream. str0m does not offer
+    /// FlexFEC itself. Off by default.
+    pub fn enable_flexfec(&mut self, enabled: bool) {
+        self.flexfec = enabled;
+    }
+
+    /// Whether an offered `flexfec-03` is answered.
+    pub fn flexfec_enabled(&self) -> bool {
+        self.flexfec
     }
 
     /// Returns a reference to the payload parameters.

@@ -345,7 +345,7 @@ impl Streams {
     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {
         self.streams_tx
             .values()
-            .flat_map(|s| std::iter::once(s.ssrc()).chain(s.rtx()))
+            .flat_map(|s| std::iter::once(s.ssrc()).chain(s.rtx()).chain(s.fec()))
             .collect()
     }
 
@@ -562,12 +562,23 @@ impl Streams {
             .collect()
     }
 
+    /// The main and FlexFEC SSRC of each send stream of `mid` that has a repair stream.
+    pub(crate) fn fec_ssrcs_tx(&self, mid: Mid) -> Vec<(Ssrc, Ssrc)> {
+        self.streams_tx
+            .values()
+            .filter(|s| s.mid() == mid)
+            .filter_map(|s| Some((s.ssrc(), s.fec()?)))
+            .collect()
+    }
+
     pub(crate) fn new_ssrc(&self) -> Ssrc {
         loop {
             // This new guarantees we never get SSRC 0 (reserved for BWE probes)
             let ssrc = Ssrc::new();
 
-            let has_ssrc = self.has_stream_rx(ssrc) || self.has_stream_tx(ssrc);
+            let has_ssrc = self.has_stream_rx(ssrc)
+                || self.has_stream_tx(ssrc)
+                || self.streams_tx.values().any(|s| s.fec() == Some(ssrc));
 
             if has_ssrc {
                 continue;

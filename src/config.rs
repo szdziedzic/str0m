@@ -330,6 +330,15 @@ impl RtcConfig {
         self
     }
 
+    /// Answer an offered `flexfec-03` on video m-lines. See
+    /// [`CodecConfig::enable_flexfec`].
+    ///
+    /// Disabled by default.
+    pub fn enable_flexfec(mut self, enabled: bool) -> Self {
+        self.codec_config.enable_flexfec(enabled);
+        self
+    }
+
     /// Enable H265 video codec.
     ///
     /// Enabled by default.

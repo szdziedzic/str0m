@@ -88,6 +88,10 @@ pub enum Codec {
     /// it appears in `a=rtpmap` lines and wraps a primary audio codec.
     #[doc(hidden)]
     Red,
+    /// FlexFEC-03 repair packets (draft-ietf-payload-flexible-fec-scheme-03). Like `Rtx`,
+    /// technically not a codec; it appears in `a=rtpmap` lines of a video m-line.
+    #[doc(hidden)]
+    FlexFec03,
     /// For RTP mode. No codec.
     #[doc(hidden)]
     Null,
@@ -145,6 +149,7 @@ impl<'a> From<&'a str> for Codec {
             "telephone-event" => Codec::Tele,
             "rtx" => Codec::Rtx, // resends
             "red" => Codec::Red, // RFC 2198 redundancy
+            "flexfec-03" => Codec::FlexFec03,
             _ => Codec::Unknown,
         }
     }
@@ -168,6 +173,7 @@ impl fmt::Display for Codec {
             Codec::Tele => write!(f, "telephone-event"),
             Codec::Rtx => write!(f, "rtx"),
             Codec::Red => write!(f, "red"),
+            Codec::FlexFec03 => write!(f, "flexfec-03"),
             Codec::Null => write!(f, "null"),
             Codec::Unknown => write!(f, "unknown"),
         }

@@ -4,7 +4,6 @@ use std::ops::Deref;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 mod data;
-#[cfg(test)]
 pub(crate) use data::RtpMap;
 pub(crate) use data::is_no_stream;
 pub(crate) use data::{FormatParam, Sdp, Session, SessionAttribute, Setup};

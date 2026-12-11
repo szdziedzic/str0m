@@ -840,7 +840,9 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
                     .cloned()
                     .collect();
 
-                m.as_media_line(attrs, &ssrcs, &session.exts, &params)
+                let mut line = m.as_media_line(attrs, &ssrcs, &session.exts, &params);
+                add_fec_attrs(session, &mut line);
+                line
             })
             .collect::<Vec<_>>();
 
@@ -996,7 +998,10 @@ fn ensure_stream_tx(session: &mut Session) {
                 (ssrc, None)
             };
 
+            let fec = media.fec_pt().map(|_| session.streams.new_ssrc());
+
             let stream = session.streams.declare_stream_tx(ssrc, rtx, midrid);
+            stream.set_fec_ssrc(fec);
 
             // Configure cache size
             let size = if media.kind().is_audio() {
@@ -1301,6 +1306,13 @@ fn update_media(
         .collect();
     let already_negotiated = !media.remote_pts().is_empty();
     media.set_remote_pts(pts);
+    if !already_negotiated
+        && config.flexfec_enabled()
+        && media.kind().is_video()
+        && new_dir.is_sending()
+    {
+        media.set_fec_pt(m.flexfec_pt());
+    }
 
     let mut remote_extmap = ExtensionMap::empty();
     for (id, ext) in m.extmaps().into_iter() {
@@ -1370,6 +1382,70 @@ fn update_media(
         let midrid = MidRid(media.mid(), None);
         let suppress_nack = repair_ssrc.is_none();
         streams.expect_stream_rx(i.ssrc, repair_ssrc, midrid, suppress_nack);
+    }
+}
+
+/// The FlexFEC lines of a video m-line whose send streams have a repair SSRC: the payload type
+/// with its rtpmap and fmtp, and for each stream the repair SSRC and an
+/// `a=ssrc-group:FEC-FR <main> <repair>`.
+fn add_fec_attrs(session: &Session, line: &mut MediaLine) {
+    let mid = line.mid();
+    let Some(pt) = session.media_by_mid(mid).and_then(|m| m.fec_pt()) else {
+        return;
+    };
+    let fecs = session.streams.fec_ssrcs_tx(mid);
+    if line.disabled || fecs.is_empty() {
+        return;
+    }
+    line.pts.push(pt);
+    let codec_at = line
+        .attrs
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                MediaAttribute::Ssrc { .. } | MediaAttribute::SsrcGroup { .. }
+            )
+        })
+        .unwrap_or(line.attrs.len());
+    let rtpmap = sdp::RtpMap {
+        codec: crate::format::Codec::FlexFec03,
+        clock_rate: crate::rtp_::Frequency::NINETY_KHZ,
+        channels: None,
+    };
+    // libwebrtc offers this window, in microseconds.
+    let window = sdp::FormatParam::RepairWindow(10_000_000);
+    line.attrs.splice(
+        codec_at..codec_at,
+        [
+            MediaAttribute::RtpMap { pt, value: rtpmap },
+            MediaAttribute::Fmtp {
+                pt,
+                values: vec![window],
+            },
+        ],
+    );
+    for (main, fec) in fecs {
+        // The repair SSRC repeats the main SSRC's cname and msid.
+        let described: Vec<_> = line
+            .attrs
+            .iter()
+            .filter_map(|a| match a {
+                MediaAttribute::Ssrc { ssrc, attr, value } if *ssrc == main => {
+                    Some(MediaAttribute::Ssrc {
+                        ssrc: fec,
+                        attr: attr.clone(),
+                        value: value.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        line.attrs.extend(described);
+        line.attrs.push(MediaAttribute::SsrcGroup {
+            semantics: "FEC-FR".to_string(),
+            ssrcs: vec![main, fec],
+        });
     }
 }
 

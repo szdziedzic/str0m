@@ -381,6 +381,20 @@ impl MediaLine {
         self.attrs[idx] = dir.into();
     }
 
+    /// The payload type of `flexfec-03` at 90 kHz on this m-line, if it lists one.
+    pub fn flexfec_pt(&self) -> Option<Pt> {
+        self.attrs.iter().find_map(|a| match a {
+            MediaAttribute::RtpMap { pt, value }
+                if value.codec == Codec::FlexFec03
+                    && value.clock_rate == Frequency::NINETY_KHZ
+                    && self.pts.contains(pt) =>
+            {
+                Some(*pt)
+            }
+            _ => None,
+        })
+    }
+
     pub fn rtp_params(&self) -> Vec<PayloadParams> {
         let mut rtp_maps: Vec<_> = self
             .attrs
@@ -775,6 +789,14 @@ impl MediaLine {
         for a in &self.attrs {
             match a {
                 MediaAttribute::SsrcGroup { semantics, ssrcs } => {
+                    // a=ssrc-group:FEC-FR 659652645 98148386
+                    // The FlexFEC SSRC carries no media of its own, and str0m does not
+                    // receive FlexFEC.
+                    if semantics.eq_ignore_ascii_case("fec-fr") && ssrcs.len() == 2 {
+                        v.retain(|i| i.ssrc != ssrcs[1]);
+                        continue;
+                    }
+
                     if semantics.to_lowercase() != "fid" {
                         continue;
                     }
@@ -1132,6 +1154,10 @@ pub enum FormatParam {
     /// (the first entry of the `<primary>/<redundant>...` fmtp payload-type list).
     Red(Pt),
 
+    /// FlexFEC repair window in microseconds: how long after a media packet the repair
+    /// packets that cover it may arrive.
+    RepairWindow(u32),
+
     /// Unrecognized fmtp.
     Unknown,
 }
@@ -1182,6 +1208,7 @@ impl FormatParam {
             "mode-change-period" if v == "2" => Some(AmrWbUnsupported),
             "interleaving" => Some(AmrWbUnsupported),
             "apt" => v.parse::<u8>().map(|v| Apt(Pt::from(v))).ok(),
+            "repair-window" => v.parse().map(RepairWindow).ok(),
             _ => None,
         }
         .unwrap_or_else(|| {
@@ -1289,6 +1316,7 @@ impl fmt::Display for FormatParam {
             AmrWbUnsupported => Ok(()),
             Apt(v) => write!(f, "apt={v}"),
             Red(v) => write!(f, "{v}/{v}"),
+            RepairWindow(v) => write!(f, "repair-window={v}"),
             Unknown => Ok(()),
         }
     }
