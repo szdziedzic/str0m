@@ -4,6 +4,8 @@ use str0m::Rtc;
 use str0m::change::SdpOffer;
 use str0m::media::Mid;
 
+mod common;
+
 /// A receive-only video offer in the shape Chrome sends: H.264 with RTX, and `flexfec-03`.
 const OFFER: &str = "\
     v=0\r\n\
@@ -97,4 +99,307 @@ fn flexfec_is_not_answered_unless_enabled() {
     assert_eq!(rtc.media(mid).unwrap().fec_pt(), None);
     let mut api = rtc.direct_api();
     assert_eq!(api.stream_tx_by_mid(mid, None).unwrap().fec(), None);
+}
+
+mod send {
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
+
+    use str0m::bwe::Bitrate;
+    use str0m::change::{SdpAnswer, SdpOffer};
+    use str0m::format::Codec;
+    use str0m::media::{Direction, MediaKind, MediaTime, Mid};
+    use str0m::rtp::{FecEncoder, RawPacket, RtpHeader, Ssrc};
+    use str0m::{Event, Rtc, RtcError};
+    use tracing::info_span;
+
+    use super::common::{TestRtc, init_crypto_default, init_log, progress};
+
+    /// Emits a copy of each media packet after its fixed header. With `timer`, also one 4-byte
+    /// payload 50 ms after the last packet.
+    struct Copier {
+        timer: bool,
+        due: Option<Instant>,
+    }
+
+    fn copier(timer: bool) -> Option<Box<dyn FecEncoder>> {
+        Some(Box::new(Copier { timer, due: None }))
+    }
+
+    impl FecEncoder for Copier {
+        fn push(&mut self, now: Instant, packet: &[u8], emit: &mut dyn FnMut(&[u8])) {
+            emit(&packet[12..]);
+            self.due = self.timer.then(|| now + Duration::from_millis(50));
+        }
+
+        fn tick(&mut self, _now: Instant, emit: &mut dyn FnMut(&[u8])) {
+            emit(&[1, 2, 3, 4]);
+            self.due = None;
+        }
+
+        fn deadline(&self) -> Option<Instant> {
+            self.due
+        }
+    }
+
+    /// R receives video and offers `flexfec-03`; L sends and answers it.
+    fn pair(estimate: Option<Bitrate>) -> Result<(TestRtc, TestRtc, Mid), RtcError> {
+        init_log();
+        init_crypto_default();
+        let now = Instant::now();
+        let rtc_l = Rtc::builder()
+            .enable_flexfec(true)
+            .enable_raw_packets(true)
+            .enable_bwe(estimate)
+            .build(now);
+        let rtc_r = Rtc::builder().build(now);
+        let mut l = TestRtc::new_with_rtc(info_span!("L"), rtc_l);
+        let mut r = TestRtc::new_with_rtc(info_span!("R"), rtc_r);
+        l.add_host_candidate((Ipv4Addr::new(1, 1, 1, 1), 1000).into());
+        r.add_host_candidate((Ipv4Addr::new(2, 2, 2, 2), 2000).into());
+
+        let mut change = r.sdp_api();
+        let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+        let mut sdp = offer.to_sdp_string();
+        let mline = sdp
+            .lines()
+            .find(|l| l.starts_with("m=video"))
+            .unwrap()
+            .to_string();
+        sdp = sdp.replace(&format!("{mline}\r\n"), &format!("{mline} 49\r\n"));
+        sdp = sdp.replace(
+            &format!("a=mid:{mid}\r\n"),
+            &format!("a=mid:{mid}\r\na=rtpmap:49 flexfec-03/90000\r\na=fmtp:49 repair-window=10000000\r\n"),
+        );
+        let answer = l
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(&sdp).unwrap())?;
+        let answer = SdpAnswer::from_sdp_string(&answer.to_sdp_string()).unwrap();
+        r.sdp_api().accept_answer(pending, answer)?;
+
+        for _ in 0..1000 {
+            if l.is_connected() && r.is_connected() && l.media(mid).is_some() {
+                break;
+            }
+            progress(&mut l, &mut r)?;
+        }
+        assert!(l.is_connected() && r.is_connected());
+        l.events.clear();
+        r.events.clear();
+        Ok((l, r, mid))
+    }
+
+    /// Writes `frames` H.264 frames of `size` bytes, one every 16 ms, then runs the pair for
+    /// `tail`. Returns the RTP packets L sent, in order, before SRTP.
+    fn send(
+        l: &mut TestRtc,
+        r: &mut TestRtc,
+        mid: Mid,
+        frames: u32,
+        size: usize,
+        tail: Duration,
+    ) -> Result<Vec<(RtpHeader, Vec<u8>)>, RtcError> {
+        let pt = l
+            .codec_config()
+            .find(|p| {
+                p.spec().codec == Codec::H264 && p.spec().format.packetization_mode == Some(1)
+            })
+            .unwrap()
+            .pt();
+        for i in 0..frames {
+            let mut frame = vec![0, 0, 0, 1, 0x65];
+            frame.resize(5 + size, i as u8);
+            let at = l.last;
+            l.writer(mid)
+                .unwrap()
+                .write(pt, at, MediaTime::from_90khz(i as u64 * 1440), frame)?;
+            let until = l.last + Duration::from_millis(16);
+            while l.last < until {
+                progress(l, r)?;
+            }
+        }
+        let until = l.last + tail;
+        while l.last < until {
+            progress(l, r)?;
+        }
+        Ok(l.events
+            .drain(..)
+            .filter_map(|(_, e)| match e.as_raw_packet() {
+                Some(RawPacket::RtpTx(h, b)) => Some((h.clone(), b.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn fec_ssrc(l: &mut TestRtc, mid: Mid) -> Ssrc {
+        l.direct_api()
+            .stream_tx_by_mid(mid, None)
+            .unwrap()
+            .fec()
+            .unwrap()
+    }
+
+    #[test]
+    fn each_repair_packet_goes_out_on_the_fec_ssrc_after_its_media_packet() -> Result<(), RtcError>
+    {
+        let (mut l, mut r, mid) = pair(None)?;
+        let fec = fec_ssrc(&mut l, mid);
+        assert!(
+            l.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .set_fec_encoder(copier(true))
+        );
+
+        let sent = send(&mut l, &mut r, mid, 10, 3000, Duration::from_millis(200))?;
+        let main = l.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc();
+        let media: Vec<_> = sent.iter().filter(|(h, _)| h.ssrc == main).collect();
+        let repair: Vec<_> = sent.iter().filter(|(h, _)| h.ssrc == fec).collect();
+
+        // A copy for each media packet, and one from the timer after the last frame.
+        assert!(media.len() >= 30, "{} media packets", media.len());
+        assert_eq!(repair.len(), media.len() + 1);
+        for (i, (h, b)) in repair.iter().enumerate() {
+            assert_eq!(h.payload_type, 49.into());
+            let first = repair[0].0.sequence_number;
+            assert_eq!(
+                h.sequence_number,
+                first.wrapping_add(i as u16),
+                "its own sequence numbers"
+            );
+            assert!(
+                h.ext_vals.transport_cc.is_some(),
+                "counted by transport feedback"
+            );
+            if i < media.len() {
+                assert_eq!(
+                    &b[h.header_len..],
+                    &media[i].1[12..],
+                    "the packet as sent, after its fixed header"
+                );
+            }
+        }
+        // Every repair packet follows the media packet it was made from.
+        let mut seen_media = 0;
+        let mut seen_repair = 0;
+        for (h, _) in &sent {
+            if h.ssrc == fec {
+                seen_repair += 1;
+                assert!(seen_repair <= seen_media || seen_repair == media.len() + 1);
+            } else if h.ssrc == main {
+                seen_media += 1;
+            }
+        }
+        let transport: Vec<u16> = sent
+            .iter()
+            .filter_map(|(h, _)| h.ext_vals.transport_cc)
+            .collect();
+        assert!(
+            transport.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+            "one transport-wide sequence"
+        );
+
+        let bytes: usize = repair.iter().map(|(h, b)| b.len() - h.header_len).sum();
+        let mut api = l.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        assert_eq!(stream.fec_sent(), (repair.len() as u64, bytes as u64));
+
+        // The receiver takes the repair SSRC for no stream of its own, and gets the media.
+        let frames = r
+            .events
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::MediaData(_)))
+            .count();
+        assert_eq!(frames, 10);
+        assert!(r.direct_api().stream_rx(&fec).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn without_an_encoder_nothing_is_sent_on_the_fec_ssrc() -> Result<(), RtcError> {
+        let (mut l, mut r, mid) = pair(None)?;
+        let fec = fec_ssrc(&mut l, mid);
+        let sent = send(&mut l, &mut r, mid, 10, 3000, Duration::from_millis(200))?;
+        assert!(sent.len() >= 30);
+        assert!(sent.iter().all(|(h, _)| h.ssrc != fec));
+
+        // An encoder removed again sends nothing more.
+        let mut api = l.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        stream.set_fec_encoder(copier(true));
+        stream.set_fec_encoder(None);
+        assert!(!stream.has_fec_encoder());
+        let sent = send(&mut l, &mut r, mid, 10, 3000, Duration::from_millis(200))?;
+        assert!(sent.iter().all(|(h, _)| h.ssrc != fec));
+        assert_eq!(
+            l.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .fec_sent(),
+            (0, 0)
+        );
+        Ok(())
+    }
+
+    /// The time from the first RTP packet to the last, for frames sent through a pacer at
+    /// 2 Mbps, with and without a copy of every packet.
+    fn paced_span(copies: bool) -> Result<(Duration, usize, usize), RtcError> {
+        let (mut l, mut r, mid) = pair(Some(Bitrate::kbps(2000)))?;
+        let fec = fec_ssrc(&mut l, mid);
+        let main = l.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc();
+        if copies {
+            l.direct_api()
+                .stream_tx_by_mid(mid, None)
+                .unwrap()
+                .set_fec_encoder(copier(false));
+        }
+        // 300 kB in one go: over a second at 2 Mbps.
+        let pt = l
+            .codec_config()
+            .find(|p| {
+                p.spec().codec == Codec::H264 && p.spec().format.packetization_mode == Some(1)
+            })
+            .unwrap()
+            .pt();
+        let mut frame = vec![0, 0, 0, 1, 0x65];
+        frame.resize(300_000, 7);
+        let at = l.last;
+        l.writer(mid)
+            .unwrap()
+            .write(pt, at, MediaTime::ZERO, frame)?;
+        let mut times = vec![];
+        let (mut media, mut repair) = (0, 0);
+        let until = l.last + Duration::from_secs(6);
+        while l.last < until {
+            progress(&mut l, &mut r)?;
+            for (t, e) in l.events.drain(..) {
+                if let Some(RawPacket::RtpTx(h, _)) = e.as_raw_packet() {
+                    if h.ssrc == fec {
+                        repair += 1;
+                    } else if h.ssrc == main {
+                        media += 1;
+                    } else {
+                        continue;
+                    }
+                    times.push(t);
+                }
+            }
+        }
+        Ok((*times.last().unwrap() - times[0], media, repair))
+    }
+
+    #[test]
+    fn repair_packets_are_paced_with_the_media() -> Result<(), RtcError> {
+        let (alone, media_alone, none) = paced_span(false)?;
+        let (both, media, repair) = paced_span(true)?;
+        assert_eq!(none, 0);
+        assert_eq!(media, media_alone);
+        assert_eq!(repair, media);
+        // Twice the bytes through the same pacer take at least about twice as long. Sent
+        // beside the pacer, the copies add almost nothing to the span.
+        let ratio = both.as_secs_f64() / alone.as_secs_f64();
+        assert!(ratio > 1.7, "{alone:?} alone, {both:?} with copies");
+        Ok(())
+    }
 }

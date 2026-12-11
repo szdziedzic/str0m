@@ -27,6 +27,7 @@ use crate::util::value_history::ValueHistory;
 use crate::util::{InstantExt, already_happened, not_happening};
 
 use super::RtpPacket;
+use super::fec::{FecEncoder, FecTx};
 use super::register_nack::DEFAULT_RTT;
 use super::rtx_cache::RtxCache;
 use super::send_queue::SendQueue;
@@ -91,8 +92,8 @@ pub struct StreamTx {
     /// Identifier of a resend (RTX) stream. If we are doing resends.
     rtx: Option<Ssrc>,
 
-    /// Identifier of the FlexFEC repair stream, if one was negotiated.
-    fec: Option<Ssrc>,
+    /// The FlexFEC repair stream, if one was negotiated.
+    fec: Option<FecTx>,
 
     /// The Media mid and rid this stream belongs to.
     midrid: MidRid,
@@ -428,11 +429,34 @@ impl StreamTx {
 
     /// The SSRC of the FlexFEC repair stream, if one was negotiated.
     pub fn fec(&self) -> Option<Ssrc> {
-        self.fec
+        self.fec.as_ref().map(|f| f.ssrc())
     }
 
     pub(crate) fn set_fec_ssrc(&mut self, fec: Option<Ssrc>) {
-        self.fec = fec;
+        self.fec = fec.map(FecTx::new);
+    }
+
+    /// Installs the encoder that makes this stream's repair packets, or removes it with
+    /// `None`. Without one, nothing is sent on the FlexFEC SSRC. Repair packets still queued
+    /// from an earlier encoder are dropped.
+    ///
+    /// Returns false, and installs nothing, when the stream has no FlexFEC SSRC.
+    pub fn set_fec_encoder(&mut self, encoder: Option<Box<dyn FecEncoder>>) -> bool {
+        let Some(fec) = &mut self.fec else {
+            return false;
+        };
+        fec.set_encoder(encoder);
+        true
+    }
+
+    /// Whether an encoder is installed with [`StreamTx::set_fec_encoder`].
+    pub fn has_fec_encoder(&self) -> bool {
+        self.fec.as_ref().is_some_and(|f| f.has_encoder())
+    }
+
+    /// Repair packets sent on the FlexFEC SSRC, and their payload bytes, RTP headers excluded.
+    pub fn fec_sent(&self) -> (u64, u64) {
+        self.fec.as_ref().map_or((0, 0), |f| f.sent())
     }
 
     /// Mid for this stream.
@@ -587,6 +611,9 @@ impl StreamTx {
         if is_probe && twcc.is_none() {
             return None;
         }
+        if self.fec.as_ref().is_some_and(|f| f.peek().is_some()) {
+            return self.poll_packet_fec(now, exts, twcc, buf);
+        }
         let ssrc_rtx = self.rtx;
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
@@ -601,6 +628,7 @@ impl StreamTx {
         };
 
         let pop_send_queue = next.kind == NextPacketKind::Regular;
+        let rtp_timestamp = next.pkt.header.timestamp;
 
         // Need the header for the receipt and modifications
         // TODO: Can we remove this?
@@ -828,6 +856,9 @@ impl StreamTx {
             if pkt.nackable {
                 self.rtx_cache.cache_sent_packet(pkt, now);
             }
+            if let Some(fec) = &mut self.fec {
+                fec.on_media_sent(now, buf, rtp_timestamp);
+            }
         }
 
         Some(PacketReceipt {
@@ -835,6 +866,48 @@ impl StreamTx {
             seq_no,
             is_padding,
             payload_size: body_len,
+        })
+    }
+
+    /// Writes the next repair packet into `buf`: the FlexFEC SSRC and payload type, its own
+    /// sequence number, and the transport-wide sequence number and send time where negotiated.
+    fn poll_packet_fec(
+        &mut self,
+        now: Instant,
+        exts: &ExtensionMap,
+        twcc: Option<&mut u64>,
+        buf: &mut Vec<u8>,
+    ) -> Option<PacketReceipt> {
+        let fec = self.fec.as_mut()?;
+        let (payload, timestamp, pt, seq_no) = fec.peek()?;
+        let mut header = RtpHeader {
+            payload_type: pt,
+            sequence_number: *seq_no as u16,
+            timestamp,
+            ssrc: fec.ssrc(),
+            ..Default::default()
+        };
+        if exts.id_of(Extension::AbsoluteSendTime).is_some() {
+            header.ext_vals.abs_send_time = Some(now);
+        }
+        if let Some(twcc) = twcc {
+            header.ext_vals.transport_cc = Some(*twcc as u16);
+            *twcc += 1;
+        }
+        buf.resize(DATAGRAM_MAX_PACKET_SIZE, 0);
+        let header_len = header.write_to(buf, exts);
+        header.header_len = header_len;
+        let payload_size = payload.len();
+        buf[header_len..header_len + payload_size].copy_from_slice(payload);
+        buf.truncate(header_len + payload_size);
+        fec.sent_one();
+        self.last_used = now;
+
+        Some(PacketReceipt {
+            header,
+            seq_no,
+            is_padding: false,
+            payload_size,
         })
     }
 
@@ -1218,6 +1291,10 @@ impl StreamTx {
             snapshot.merge(&snapshot_padding);
         }
 
+        if let Some(snapshot_fec) = self.fec.as_ref().and_then(|f| f.queue_state(now)) {
+            snapshot.merge(&snapshot_fec);
+        }
+
         self.queue_info = Some(snapshot);
 
         QueueState {
@@ -1301,7 +1378,12 @@ impl StreamTx {
     }
 
     pub(crate) fn need_timeout(&self) -> bool {
-        self.send_queue.need_timeout()
+        self.send_queue.need_timeout() || self.fec.as_ref().is_some_and(|f| f.need_timeout())
+    }
+
+    /// When the FlexFEC encoder's timer is due.
+    pub(crate) fn fec_deadline(&self) -> Option<Instant> {
+        self.fec.as_ref()?.deadline()
     }
 
     pub(crate) fn handle_timeout<'a>(
@@ -1316,11 +1398,19 @@ impl StreamTx {
         }
 
         self.send_queue.handle_timeout(now);
+
+        if let Some(fec) = &mut self.fec {
+            let timestamp = self.rtp_and_wallclock.map_or(0, |(t, _)| t);
+            fec.handle_timeout(now, timestamp);
+        }
     }
 
     fn on_first_timeout(&mut self, media: &Media, config: &CodecConfig) {
         // Always set on first timeout.
         self.kind = Some(media.kind());
+        if let Some(fec) = &mut self.fec {
+            fec.set_pt(media.fec_pt());
+        }
         self.cname = Some(media.cname().to_string());
 
         // Set on first timeout, if not set already by configuration.

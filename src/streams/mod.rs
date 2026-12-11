@@ -18,9 +18,11 @@ use crate::rtp_::{MediaTime, SenderInfo};
 use crate::rtp_::{Mid, Rid, SeqNo};
 use crate::util::already_happened;
 
+pub use self::fec::FecEncoder;
 pub use self::receive::StreamRx;
 pub use self::send::{RtpWrite, StreamTx, StreamTxQueueInfo};
 
+mod fec;
 mod receive;
 pub(crate) mod register;
 pub(crate) mod register_nack;
@@ -414,7 +416,10 @@ impl Streams {
         if self.streams_tx.values().any(|s| s.need_timeout()) {
             Some(already_happened())
         } else {
-            None
+            self.streams_tx
+                .values()
+                .filter_map(|s| s.fec_deadline())
+                .min()
         }
     }
 
