@@ -73,6 +73,17 @@ impl Bwe {
         }
     }
 
+    /// See [`RtcConfig::set_bwe_delay_margin`][crate::RtcConfig::set_bwe_delay_margin].
+    pub fn set_delay_margin(&mut self, enabled: bool) {
+        self.bwe.delay_controller.set_delay_margin(enabled);
+    }
+
+    /// The setting of [`Self::set_delay_margin`], read back from the detector.
+    #[cfg(test)]
+    pub fn delay_margin(&self) -> bool {
+        self.bwe.delay_controller.delay_margin()
+    }
+
     pub fn handle_timeout(&mut self, now: Instant, do_probe: bool) -> Option<ProbeClusterConfig> {
         let result = self.bwe.handle_timeout(self.desired_bitrate, do_probe, now);
         if let Some(estimate) = self.bwe.last_estimate() {
@@ -419,7 +430,9 @@ impl SendSideBandwidthEstimator {
     }
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
+        let delay_margin = self.delay_controller.delay_margin();
         *self = Self::new(init_bitrate);
+        self.delay_controller.set_delay_margin(delay_margin);
     }
 }
 
@@ -881,6 +894,16 @@ mod test {
         assert_eq!(bwe.minimum_bitrate(), Bitrate::kbps(800));
         assert_eq!(bwe.desired_bitrate, Bitrate::mbps(3));
         assert_eq!(bwe.last_estimate(), Some(Bitrate::kbps(200)));
+    }
+
+    #[test]
+    fn delay_margin_survives_estimator_reset() {
+        let mut bwe = Bwe::new(Bitrate::kbps(300));
+        for enabled in [true, false] {
+            bwe.set_delay_margin(enabled);
+            bwe.reset(Bitrate::kbps(200));
+            assert_eq!(bwe.delay_margin(), enabled);
+        }
     }
 
     #[test]

@@ -170,10 +170,11 @@ impl Session {
         while *id > MAX_ID {
             id = (*id >> 1).into();
         }
-        let (pacer, bwe) = if let Some(config) = &config.bwe_config {
-            let rate = config.initial_bitrate;
+        let (pacer, bwe) = if let Some(bwe_config) = &config.bwe_config {
+            let rate = bwe_config.initial_bitrate;
             let pacer = PacerImpl::leaky_bucket(rate * 2.0);
-            let bwe = Bwe::new(rate);
+            let mut bwe = Bwe::new(rate);
+            bwe.set_delay_margin(config.bwe_delay_margin);
             (pacer, Some(bwe))
         } else {
             (PacerImpl::null(), None)
@@ -1633,6 +1634,14 @@ mod tests {
         let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
         session.set_keying_material(mat, crypto, profile, true);
         session
+    }
+
+    #[test]
+    fn the_delay_margin_option_reaches_the_detector() {
+        let config = RtcConfig::default().enable_bwe(Some(Bitrate::kbps(300)));
+        let margin = |config: &RtcConfig| Session::new(config).bwe.map(|bwe| bwe.delay_margin());
+        assert_eq!(margin(&config), Some(false));
+        assert_eq!(margin(&config.set_bwe_delay_margin(true)), Some(true));
     }
 
     #[test]

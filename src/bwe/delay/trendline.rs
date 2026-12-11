@@ -19,6 +19,21 @@ const K_DOWN: f64 = 0.039;
 
 const DELAY_COUNT_RANGE: RangeInclusive<usize> = 60..=1000;
 
+/// With the delay margin on: how far back the delay's floor is taken from.
+const FLOOR_WINDOW_MS: f64 = 10_000.0;
+/// With the delay margin on: how far back the delay's largest fall is taken from.
+const FALL_WINDOW_MS: f64 = 1_000.0;
+/// With the delay margin on: how far back the delay must have fallen twice for its falls to count
+/// as drift. Longer than `FALL_WINDOW_MS`, so that a drift whose last second holds one long fall
+/// still counts.
+const DRIFT_WINDOW_MS: f64 = 2_000.0;
+/// With the delay margin on: each of those two falls, and the rise between them, is at least this
+/// part of the largest fall.
+const DRIFT_FALL: f64 = 0.5;
+/// With the delay margin on: overuse needs the delay above its floor by at least this many times
+/// its largest fall.
+const FALL_MARGIN: f64 = 2.0;
+
 pub struct TrendlineEstimator {
     /// The window size in packets
     window_size: usize,
@@ -52,6 +67,14 @@ pub struct TrendlineEstimator {
 
     /// Our current hypothesis about the bandwidth usage.
     hypothesis: BandwidthUsage,
+
+    /// Whether overuse also needs the delay to have left its recent range; see
+    /// [`Self::set_delay_margin`].
+    delay_margin: bool,
+
+    /// While `delay_margin` is set: the remote receive time and the delay of each observation in
+    /// about the last `FLOOR_WINDOW_MS`, in the order they were observed.
+    levels: VecDeque<(f64, f64)>,
 }
 
 impl TrendlineEstimator {
@@ -68,7 +91,30 @@ impl TrendlineEstimator {
             overuse: None,
             last_threshold_update: None,
             hypothesis: BandwidthUsage::Normal,
+            delay_margin: false,
+            levels: VecDeque::default(),
         }
+    }
+
+    /// Sets whether overuse also needs the delay to have left its recent range: to be above its
+    /// least value in the last `FLOOR_WINDOW_MS` by at least `FALL_MARGIN` times its largest
+    /// fall within the last `FALL_WINDOW_MS`.
+    ///
+    /// A path whose delay drifts, such as Wi-Fi or a cellular link, raises the trend for as long
+    /// as a drift rises, as a queue does. A drift falls again and again within a range; a queue
+    /// falls once, when the sender backs off and it drains. So the margin applies only while the
+    /// delay falls repeatedly: at least twice in the last `DRIFT_WINDOW_MS`, with a rise between.
+    /// Otherwise overuse is read as with the margin off.
+    pub fn set_delay_margin(&mut self, enabled: bool) {
+        self.delay_margin = enabled;
+        if !enabled {
+            self.levels.clear();
+        }
+    }
+
+    /// The setting of [`Self::set_delay_margin`].
+    pub fn delay_margin(&self) -> bool {
+        self.delay_margin
     }
 
     pub fn add_delay_observation(&mut self, delay_variation: InterGroupDelayDelta, now: Instant) {
@@ -116,9 +162,23 @@ impl TrendlineEstimator {
             self.smoothed_delay * SMOOTHING_COEF + (1.0 - SMOOTHING_COEF) * self.accumulated_delay;
 
         let remote_recv_time = last_remote_recv_time - zero_time;
+        let remote_recv_time_ms = remote_recv_time.as_secs_f64() * 1000.0;
+        if self.delay_margin {
+            self.levels
+                .push_back((remote_recv_time_ms, self.accumulated_delay));
+            // Trimmed from the front in the order observed: a group observed out of remote time
+            // order leaves no earlier than the group observed before it.
+            while self
+                .levels
+                .front()
+                .is_some_and(|(t, _)| *t < remote_recv_time_ms - FLOOR_WINDOW_MS)
+            {
+                self.levels.pop_front();
+            }
+        }
         let timing = Timing {
             at: now,
-            remote_recv_time_ms: remote_recv_time.as_secs_f64() * 1000.0,
+            remote_recv_time_ms,
             smoothed_delay_ms: self.smoothed_delay,
         };
 
@@ -183,7 +243,7 @@ impl TrendlineEstimator {
 
         log_trendline_modified_trend!(modified_trend, self.delay_threshold);
 
-        if modified_trend > self.delay_threshold {
+        if modified_trend > self.delay_threshold && self.delay_left_its_range() {
             let overuse = match &mut self.overuse {
                 Some(o) => {
                     o.time_overusing += variation.send_delta;
@@ -229,6 +289,54 @@ impl TrendlineEstimator {
 
         self.previous_trend = trend;
         self.update_threshold(modified_trend, now);
+    }
+
+    /// Whether the newest delay has left the range it drifts in. Always true with the margin off,
+    /// and while the delay does not drift; see [`Self::falls_repeatedly`].
+    fn delay_left_its_range(&self) -> bool {
+        let Some(&(newest_t, newest)) = self.levels.back() else {
+            return true;
+        };
+        let mut floor = f64::INFINITY;
+        let mut highest = f64::NEG_INFINITY;
+        // The most the delay dropped from one observation to a later one.
+        let mut fall: f64 = 0.0;
+        for &(t, delay) in &self.levels {
+            floor = floor.min(delay);
+            if t >= newest_t - FALL_WINDOW_MS {
+                highest = highest.max(delay);
+                fall = fall.max(highest - delay);
+            }
+        }
+        newest - floor >= FALL_MARGIN * fall
+            || !self.falls_repeatedly(newest_t - DRIFT_WINDOW_MS, DRIFT_FALL * fall)
+    }
+
+    /// Whether the delay has fallen by at least `least`, risen by as much and fallen by as much
+    /// again since `from_ms`. A drifting delay does; a queue that drains once does not.
+    fn falls_repeatedly(&self, from_ms: f64, least: f64) -> bool {
+        let recent = self.levels.iter().filter(|(t, _)| *t >= from_ms);
+        let mut falls = 0;
+        let mut falling = false;
+        // The highest delay since the last fall ended, or the lowest since it began.
+        let mut turn = f64::NEG_INFINITY;
+        for &(_, delay) in recent {
+            if falling {
+                turn = turn.min(delay);
+                if delay - turn >= least {
+                    falling = false;
+                    turn = delay;
+                }
+            } else {
+                turn = turn.max(delay);
+                if turn - delay >= least {
+                    falling = true;
+                    turn = delay;
+                    falls += 1;
+                }
+            }
+        }
+        falls >= 2
     }
 
     fn update_threshold(&mut self, modified_trend: f64, now: Instant) {
@@ -384,6 +492,294 @@ mod test {
             "After getting a third increasing delay the hypothesis should move to over because \
             we have been overusing for more than 10ms"
         );
+    }
+
+    /// One-way delay, in ms, that drifts in straight lines between targets in -30..=30 ms, a new
+    /// target every 100 ms, as Wi-Fi does.
+    fn drift(t_ms: f64) -> f64 {
+        let target = |n: u64| {
+            // A fixed pseudo-random sequence, so the test is the same on every run.
+            let mut x = n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            (x % 61) as f64 - 30.0
+        };
+        let n = (t_ms / 100.0) as u64;
+        let f = (t_ms - n as f64 * 100.0) / 100.0;
+        target(n) + (target(n + 1) - target(n)) * f
+    }
+
+    /// Feeds one observation per 60 fps frame from `from_ms` to `to_ms`, each frame's one-way
+    /// delay being `delay(t)`, and returns the times at which the hypothesis was overuse.
+    fn feed(
+        estimator: &mut TrendlineEstimator,
+        base: Instant,
+        from_ms: f64,
+        to_ms: f64,
+        delay: impl Fn(f64) -> f64,
+    ) -> Vec<f64> {
+        let frame = 1000.0 / 60.0;
+        let mut overuse = vec![];
+        let mut t = from_ms;
+        while t < to_ms {
+            let (prev, now) = (delay(t - frame), delay(t));
+            let recv = base + Duration::from_micros(((t + now) * 1000.0) as u64);
+            estimator.add_delay_observation(
+                InterGroupDelayDelta {
+                    send_delta: Duration::from_micros((frame * 1000.0) as u64).into(),
+                    arrival_delta: Duration::from_micros(((frame + now - prev) * 1000.0) as u64)
+                        .into(),
+                    last_remote_recv_time: recv,
+                },
+                recv,
+            );
+            if estimator.hypothesis() == BandwidthUsage::Overuse {
+                overuse.push(t);
+            }
+            t += frame;
+        }
+        overuse
+    }
+
+    fn with_margin(enabled: bool) -> TrendlineEstimator {
+        let mut estimator = TrendlineEstimator::new(20);
+        estimator.set_delay_margin(enabled);
+        estimator
+    }
+
+    /// The time of the first overuse at or after `from_ms`, less `from_ms`.
+    fn first_after(overuse: &[f64], from_ms: f64) -> Option<f64> {
+        overuse
+            .iter()
+            .find(|t| **t >= from_ms)
+            .map(|t| (t - from_ms).round())
+    }
+
+    #[test]
+    fn delay_that_drifts_inside_a_band_is_not_overuse() {
+        let base = Instant::now() + Duration::from_secs(1);
+        let delay = |t| 100.0 + drift(t);
+        let without = feed(&mut with_margin(false), base, 1000.0, 61_000.0, delay);
+        let with = feed(&mut with_margin(true), base, 1000.0, 61_000.0, delay);
+        // 3,600 observations.
+        assert!(without.len() > 500, "without the margin: {}", without.len());
+        assert!(with.len() <= 36, "with the margin: {}", with.len());
+    }
+
+    #[test]
+    fn a_queue_that_builds_on_a_drifting_delay_is_overuse_within_300_ms() {
+        let base = Instant::now() + Duration::from_secs(1);
+        // From 30 s, 6 Mbps into a 4 Mbps link: the queue grows by 0.5 ms each ms.
+        let delay = |t: f64| 100.0 + drift(t) + (t - 30_000.0).max(0.0) * 0.5;
+        let overuse = feed(&mut with_margin(true), base, 1000.0, 31_000.0, delay);
+        let first = first_after(&overuse, 30_000.0);
+        assert!(
+            first.is_some_and(|ms| ms <= 300.0),
+            "{first:?} ms after the queue"
+        );
+    }
+
+    #[test]
+    fn a_slow_queue_on_a_drifting_delay_is_overuse_within_1_s() {
+        let base = Instant::now() + Duration::from_secs(1);
+        // From 30 s, 6 Mbps into a 5.4 Mbps link: the queue grows by 0.11 ms each ms.
+        let delay = |t: f64| 100.0 + drift(t) + (t - 30_000.0).max(0.0) * 0.11;
+        let overuse = feed(&mut with_margin(true), base, 1000.0, 33_000.0, delay);
+        let first = first_after(&overuse, 30_000.0);
+        assert!(
+            first.is_some_and(|ms| ms <= 1000.0),
+            "{first:?} ms after the queue"
+        );
+    }
+
+    #[test]
+    fn a_queue_that_keeps_growing_on_a_drifting_delay_stays_overuse() {
+        let base = Instant::now() + Duration::from_secs(1);
+        // From 30 s the queue grows by 0.03 ms each ms. Within a second, the drift hides it;
+        // over 10 s it is 300 ms.
+        let delay = |t: f64| 100.0 + drift(t) + (t - 30_000.0).max(0.0) * 0.03;
+        let count = |enabled| {
+            let overuse = feed(&mut with_margin(enabled), base, 1000.0, 40_000.0, delay);
+            overuse.iter().filter(|t| **t >= 30_000.0).count()
+        };
+        let (without, with) = (count(false), count(true));
+        assert!(
+            with * 2 >= without,
+            "overuse at {with} observations, {without} without"
+        );
+    }
+
+    #[test]
+    fn delay_that_never_falls_is_read_as_without_the_margin() {
+        let base = Instant::now() + Duration::from_secs(1);
+        // A queue built at 0.5 ms each ms from 20 s to `held` ms above the base, held until
+        // `rise_at`, then rising by `slope` ms each ms; and a 15 s ramp.
+        let held = |held: f64, rise_at: f64, slope: f64| {
+            move |t: f64| {
+                let built = ((t - 20_000.0).max(0.0) * 0.5).min(held);
+                100.0 + built + (t - rise_at).max(0.0) * slope
+            }
+        };
+        let ramp = |t: f64| 100.0 + (t - 20_000.0).clamp(0.0, 15_000.0) * 0.1;
+        let cases: [(&str, Box<dyn Fn(f64) -> f64>, f64); 4] = [
+            (
+                "80 ms held 6 s, then 0.1",
+                Box::new(held(80.0, 26_160.0, 0.1)),
+                26_160.0,
+            ),
+            (
+                "80 ms held 6 s, then 0.05",
+                Box::new(held(80.0, 26_160.0, 0.05)),
+                26_160.0,
+            ),
+            (
+                "150 ms held 7 s, then 0.2",
+                Box::new(held(150.0, 27_300.0, 0.2)),
+                27_300.0,
+            ),
+            ("a 15 s ramp of 0.1, 12 s in", Box::new(ramp), 32_000.0),
+        ];
+        for (name, delay, rise_at) in cases {
+            let without = feed(&mut with_margin(false), base, 1000.0, 40_000.0, &delay);
+            let with = feed(&mut with_margin(true), base, 1000.0, 40_000.0, &delay);
+            assert!(
+                first_after(&without, rise_at).is_some(),
+                "{name}: no overuse"
+            );
+            assert_eq!(with, without, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_queue_that_drains_once_is_read_as_without_the_margin() {
+        let base = Instant::now() + Duration::from_secs(1);
+        // A queue builds to `peak` ms at 0.5 ms each ms from 20 s, drains at 0.8 ms each ms, as
+        // after the sender backs off, and `pause` ms later builds again at `slope`.
+        for (peak, pause, slope) in [
+            (100.0, 0.0, 0.1),
+            (100.0, 300.0, 0.1),
+            (100.0, 700.0, 0.1),
+            (50.0, 0.0, 0.1),
+            (100.0, 0.0, 0.5),
+            (200.0, 0.0, 0.1),
+        ] {
+            let full = 20_000.0 + peak / 0.5;
+            let again = full + peak / 0.8 + pause;
+            let delay = |t: f64| {
+                let first = ((t - 20_000.0).max(0.0) * 0.5).min(peak);
+                let drained = ((t - full).max(0.0) * 0.8).min(peak);
+                100.0 + first - drained + (t - again).max(0.0) * slope
+            };
+            let without = feed(&mut with_margin(false), base, 1000.0, 23_000.0, delay);
+            let with = feed(&mut with_margin(true), base, 1000.0, 23_000.0, delay);
+            let name = format!("{peak} ms, {pause} ms, {slope}");
+            assert!(first_after(&without, again).is_some(), "{name}: no overuse");
+            assert_eq!(with, without, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_margin_holds_at_its_edges() {
+        let left = |levels: &[(f64, f64)]| {
+            let mut estimator = with_margin(true);
+            estimator.levels.extend(levels);
+            estimator.delay_left_its_range()
+        };
+        let with_newest = |levels: &[(f64, f64)], t: f64, delay: f64| {
+            let mut levels = levels.to_vec();
+            levels.push((t, delay));
+            left(&levels)
+        };
+
+        // Two falls of 20: twice that above the floor.
+        let drift = [(0., 0.), (100., 20.), (200., 0.), (300., 20.), (400., 0.)];
+        assert!(with_newest(&drift, 500., 40.));
+        assert!(!with_newest(&drift, 500., 39.));
+
+        // Falls of 40, then of 10 in the last second: twice 10.
+        let calmer = [
+            (0., 0.),
+            (100., 40.),
+            (200., 0.),
+            (300., 40.),
+            (400., 0.),
+            (1400., 10.),
+            (1500., 0.),
+            (1600., 10.),
+            (1700., 0.),
+        ];
+        assert!(with_newest(&calmer, 1800., 20.));
+        assert!(!with_newest(&calmer, 1800., 19.));
+
+        // The other of two falls at the edge of the drift window, and just out of it.
+        let two_falls = |t: f64| [(t, 20.), (t + 100., 0.), (2300., 20.), (2400., 0.)];
+        assert!(!with_newest(&two_falls(500.), 2500., 10.));
+        assert!(with_newest(&two_falls(499.), 2500., 10.));
+
+        // The other fall half as large, and just under half.
+        let uneven = |other: f64| [(0., 0.), (100., other), (200., 0.), (300., 20.), (400., 0.)];
+        assert!(!with_newest(&uneven(10.), 500., 10.));
+        assert!(with_newest(&uneven(9.), 500., 10.));
+
+        // Two falls of at least half of 20, with a rise of half of it between, and just under.
+        let rise = |ms: f64| [(0., 20.), (100., 15. - ms), (200., 15.), (300., 0.)];
+        assert!(!with_newest(&rise(10.), 400., 10.));
+        assert!(with_newest(&rise(9.), 400., 10.));
+
+        // The top of the largest fall, at 300, at the edge of the fall window, and just out of it.
+        assert!(!with_newest(&drift, 1300., 10.));
+        assert!(with_newest(&drift, 1301., 10.));
+    }
+
+    #[test]
+    fn a_second_queue_four_seconds_after_a_first_is_overuse_as_soon() {
+        let base = Instant::now() + Duration::from_secs(1);
+        let queue = |t: f64, start: f64| {
+            // 1 s growing by 0.5 ms each ms, then draining by 0.5 ms each ms.
+            let up = (t - start).clamp(0.0, 1000.0) * 0.5;
+            (up - (t - start - 1000.0).max(0.0) * 0.5).max(0.0)
+        };
+        let delay = |t: f64| 100.0 + queue(t, 30_000.0) + queue(t, 35_000.0);
+        let overuse = feed(&mut with_margin(true), base, 1000.0, 36_000.0, delay);
+        let first = first_after(&overuse, 30_000.0);
+        let second = first_after(&overuse, 35_000.0);
+        assert!(first.is_some_and(|ms| ms <= 250.0), "{first:?}");
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn the_margin_keeps_only_the_floor_window() {
+        let base = Instant::now() + Duration::from_secs(1);
+        let mut estimator = with_margin(true);
+        feed(&mut estimator, base, 1000.0, 61_000.0, |t| 100.0 + drift(t));
+        // 60 observations a second for 10 s, and the one at the window's edge. The drift moves
+        // when they are received by up to 60 ms, 4 observations.
+        let kept = estimator.levels.len();
+        assert!((596..=605).contains(&kept), "{kept}");
+
+        // Turned off, it keeps none and adds none.
+        estimator.set_delay_margin(false);
+        assert!(estimator.levels.is_empty());
+        feed(&mut estimator, base, 61_000.0, 62_000.0, |t| {
+            100.0 + drift(t)
+        });
+        assert!(estimator.levels.is_empty());
+
+        // One observation each 500 ms for 30 s: the one exactly 10 s old is kept.
+        let mut estimator = with_margin(true);
+        for n in 1..=60 {
+            let recv = base + duration_ms(500 * n);
+            estimator.add_delay_observation(
+                InterGroupDelayDelta {
+                    send_delta: duration_ms(500).into(),
+                    arrival_delta: duration_ms(500).into(),
+                    last_remote_recv_time: recv,
+                },
+                recv,
+            );
+        }
+        assert_eq!(estimator.levels.len(), 21);
     }
 
     fn duration_ms(ms: u64) -> Duration {

@@ -57,6 +57,16 @@ impl DelayController {
         }
     }
 
+    /// See [`TrendlineEstimator::set_delay_margin`].
+    pub fn set_delay_margin(&mut self, enabled: bool) {
+        self.trendline_estimator.set_delay_margin(enabled);
+    }
+
+    /// The setting of [`Self::set_delay_margin`].
+    pub fn delay_margin(&self) -> bool {
+        self.trendline_estimator.delay_margin()
+    }
+
     /// Record a TWCC report: `records` are all its packets, received and lost, and `acked` the
     /// received ones in order of receive time.
     pub fn update(

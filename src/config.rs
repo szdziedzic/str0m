@@ -45,6 +45,7 @@ pub struct RtcConfig {
     pub(crate) intervals: RtcpReportIntervals,
     pub(crate) bwe_config: Option<BweConfig>,
     pub(crate) bwe_smoothing: bool,
+    pub(crate) bwe_delay_margin: bool,
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
     pub(crate) reordering_timeout_audio: Option<Duration>,
@@ -538,6 +539,36 @@ impl RtcConfig {
         self.bwe_smoothing
     }
 
+    /// Sets whether the delay-based estimate reads rising delay as overuse only once the delay
+    /// has left its recent range.
+    ///
+    /// On a path whose delay drifts up and down, such as Wi-Fi or a cellular link, each rise
+    /// reads as a queue building and the estimate is cut below what the path carries. Turned on,
+    /// overuse also needs the delay above its least value in the last 10 seconds by at least
+    /// twice its largest fall in the last second. A path whose delay has not fallen at least
+    /// twice in the last 2 seconds, with a rise between, is read as before: a queue that builds,
+    /// stands or drains once is.
+    ///
+    /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to false.
+    pub fn set_bwe_delay_margin(mut self, enabled: bool) -> Self {
+        self.bwe_delay_margin = enabled;
+        self
+    }
+
+    /// Returns the setting of [`Self::set_bwe_delay_margin()`].
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder();
+    ///
+    /// // Defaults to false.
+    /// assert!(!config.bwe_delay_margin());
+    /// assert!(config.set_bwe_delay_margin(true).bwe_delay_margin());
+    /// ```
+    pub fn bwe_delay_margin(&self) -> bool {
+        self.bwe_delay_margin
+    }
+
     /// Sets the number of packets held back for reordering audio packets.
     ///
     /// Str0m tries to deliver the frames in order. This number determines how many
@@ -935,6 +966,7 @@ impl Default for RtcConfig {
             },
             bwe_config: None,
             bwe_smoothing: true,
+            bwe_delay_margin: false,
             reordering_size_audio: 15,
             reordering_size_video: 30,
             reordering_timeout_audio: Some(Duration::from_secs(1)),
