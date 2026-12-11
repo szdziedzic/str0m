@@ -518,6 +518,22 @@ impl StreamTx {
         self.rtx_ratio_cap = rtx_ratio_cap;
     }
 
+    /// Forget the packets sent so far, for a receiver about to be sent a keyframe.
+    ///
+    /// Queued resends are dropped and are not sent, and a NACK for a packet sent before this
+    /// call is not answered. After a keyframe those packets are of no use to the receiver, and
+    /// repairing a long loss can take longer than the keyframe. The cache settings are kept.
+    ///
+    /// The queue information is refreshed at `now`, so [`StreamTx::queue_info()`] stops
+    /// counting the dropped resends at once rather than at the next pacer update.
+    pub fn forget_sent_packets(&mut self, now: Instant) {
+        self.rtx_cache.clear();
+        self.resends.clear();
+        if self.queue_info.is_some() {
+            self.queue_state(now);
+        }
+    }
+
     /// Set whether this stream is unpaced or not.
     ///
     /// This is only relevant when BWE (Bandwidth Estimation) is enabled. By default, audio is unpaced
@@ -1779,6 +1795,58 @@ mod test {
 
         stream.reset_buffers();
         assert!(stream.queue_info().is_none());
+    }
+
+    #[test]
+    fn forgotten_packets_are_not_resent_or_counted_as_queued() {
+        let start = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let pt = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .expect("a default codec with RTX")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream =
+            streams.declare_stream_tx(42.into(), Some(44.into()), MidRid("vid".into(), None));
+        stream.set_rtx_cache(100, Duration::from_secs(3), None);
+        let mut buf = vec![];
+        for i in 0..10_u64 {
+            let write = RtpWrite::new(pt, i.into(), 0, start, vec![0_u8; 1000]).nackable(true);
+            stream.write_rtp(write);
+            stream.send_queue.handle_timeout(start);
+            stream
+                .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                .expect("a queued packet to send");
+        }
+        let at = start + Duration::from_millis(10);
+        stream.handle_nack([NackEntry { pid: 2, blp: 0b11 }].into_iter(), at);
+        stream.queue_state(at);
+        assert_eq!(stream.queue_info().map(|i| i.packet_count()), Some(3));
+
+        let later = at + Duration::from_millis(5);
+        stream.forget_sent_packets(later);
+        assert!(stream.resends.is_empty());
+        let info = stream.queue_info().expect("queue info");
+        assert_eq!(
+            (info.created_at(), info.byte_size(), info.packet_count()),
+            (later, 0, 0)
+        );
+        assert!(stream.poll_packet_resend(later).is_none());
+
+        // A NACK for a packet sent before is not answered; one sent after is.
+        stream.handle_nack([NackEntry { pid: 9, blp: 0 }].into_iter(), later);
+        assert!(stream.resends.is_empty());
+        let write = RtpWrite::new(pt, 10.into(), 0, later, vec![0_u8; 1000]).nackable(true);
+        stream.write_rtp(write);
+        stream.send_queue.handle_timeout(later);
+        stream
+            .poll_packet(later, &exts, None, codecs.params(), &mut buf)
+            .expect("the packet after");
+        stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), later);
+        assert_eq!(stream.resends.len(), 1);
     }
 
     #[test]
