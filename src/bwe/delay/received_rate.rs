@@ -362,6 +362,21 @@ mod test {
     }
 
     #[test]
+    fn a_late_report_is_measured_with_the_packets_a_report_with_nothing_received_gave() {
+        // 80 packets reported lost, then the 41st to the 49th reported again as received at
+        // 1.5 Mbps. The 49th was sent 49.6 ms before the last one, and its window reaches back
+        // to the 18th. The nine alone span under 25 ms, which gives no rate.
+        let start = Instant::now();
+        let lost = report(start, 80, 1600, 6400, |_| true);
+        let late = report(start, 49, 1600, 6400, |i| i < 40);
+        let mut r = ReceivedRate::default();
+        r.update(&lost.iter().collect::<Vec<_>>());
+        r.update(&late[40..].iter().collect::<Vec<_>>());
+        assert_eq!(r.rate().map(kbps), Some(1500));
+        assert_eq!(rate_of(&late[40..]), None);
+    }
+
+    #[test]
     fn packets_sent_after_the_newest_received_one_are_not_measured() {
         // 40 packets arrive at just over 0.4 of the rate they were sent at. The 40 lost after
         // them were sent 16 times as fast: counted, they would put the ratio under 0.4.
