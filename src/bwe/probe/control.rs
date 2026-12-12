@@ -529,8 +529,8 @@ impl ProbeControl {
         // Probe at 85% of pre-drop bitrate, but no higher than a probe from the current estimate.
         // WebRTC has no such limit. An estimate far above what was being sent can fall to a small
         // part of itself when the link slows, and a probe at 85% of it fills the slower link's queue.
-        let target = (drop.bitrate_before * PROBE_FRACTION_AFTER_DROP)
-            .min(self.max_from_estimate(estimate));
+        let target =
+            (drop.bitrate_before * PROBE_FRACTION_AFTER_DROP).min(self.max_from_estimate(estimate));
         self.queue_probe(target, ProbeKind::LargeDrop, desired, now);
 
         self.large_drop = None;
