@@ -56,19 +56,17 @@ impl ReceivedRate {
             .filter(|r| r.remote_recv_time().is_some())
             .max_by_key(|r| r.seq());
         let Some(newest) = newest else {
+            // No window to measure. Prune all the same, or a path that drops everything would
+            // add packets without end. The next report can give some of these packets as
+            // received after all, so a window that ends up to `WINDOW` before the last is kept.
+            if let Some(end) = self.packets.back().and_then(|p| p.sent.checked_sub(WINDOW)) {
+                self.prune(end);
+            }
             self.rate = None;
             return;
         };
         let (newest_seq, newest_sent) = (newest.seq(), newest.local_send_time());
-
-        // Packets older than any window from now on.
-        while self
-            .packets
-            .front()
-            .is_some_and(|p| p.sent + WINDOW < newest_sent)
-        {
-            self.packets.pop_front();
-        }
+        self.prune(newest_sent);
 
         let window = self
             .packets
@@ -89,6 +87,13 @@ impl ReceivedRate {
     /// The rate the last report gave, if it showed the queue.
     pub fn rate(&self) -> Option<Bitrate> {
         self.rate
+    }
+
+    /// Drop the packets older than a window that ends at a packet sent at `end`.
+    fn prune(&mut self, end: Instant) {
+        while self.packets.front().is_some_and(|p| p.sent + WINDOW < end) {
+            self.packets.pop_front();
+        }
     }
 
     fn record(&mut self, p: Reported) {
@@ -340,5 +345,49 @@ mod test {
         assert_eq!(r.rate().map(kbps), Some(1500));
         // Once each: the 5 sent more than 50 ms before the newest received one are gone.
         assert_eq!(r.packets.len(), 35);
+    }
+
+    #[test]
+    fn a_report_with_nothing_received_gives_no_rate_and_still_prunes() {
+        // One sequence of packets, 40 to a report: the first report shows the queue, every
+        // later one is all lost.
+        let records = report(Instant::now(), 4000, 1600, 6400, |i| i % 4 != 0 || i >= 40);
+        let mut r = ReceivedRate::default();
+        for (i, records) in records.chunks(40).enumerate() {
+            r.update(&records.iter().collect::<Vec<_>>());
+            assert_eq!(r.rate().map(kbps), (i == 0).then_some(1500), "report {i}");
+            // 100 ms spans 63 packets sent 1.6 ms apart.
+            assert!(r.packets.len() <= 63, "{} packets held", r.packets.len());
+        }
+    }
+
+    #[test]
+    fn packets_sent_after_the_newest_received_one_are_not_measured() {
+        // 40 packets arrive at just over 0.4 of the rate they were sent at. The 40 lost after
+        // them were sent 16 times as fast: counted, they would put the ratio under 0.4.
+        let start = Instant::now();
+        let mut records = report(start, 40, 1600, 3990, |_| false);
+        let last = start + Duration::from_micros(39 * 1600);
+        records.extend((1..=40).map(|i| {
+            let sent = last + Duration::from_micros(i * 100);
+            TwccSendRecord::test_new(TwccPacketId::new(39 + i), sent, SIZE, sent, None)
+        }));
+        assert_eq!(rate_of(&records), None);
+    }
+
+    #[test]
+    fn the_earliest_arrival_opens_the_receive_span() {
+        // As in `the_rates_count_n_minus_1_intervals`, with the arrivals of the first two
+        // packets of the newest 25 ms swapped. The span and the rate are the same.
+        let start = Instant::now();
+        let order = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
+        let records: Vec<_> = (0..10u64)
+            .map(|i| {
+                let sent = start + Duration::from_millis(i * 3);
+                let at = start + Duration::from_millis(55 + order[i as usize] * 8);
+                TwccSendRecord::test_new(TwccPacketId::new(i), sent, SIZE, sent, Some(at))
+            })
+            .collect();
+        assert_eq!(rate_of(&records), Some(1200));
     }
 }

@@ -245,3 +245,75 @@ impl DelayController {
                 .min(UPDATE_INTERVAL * 2)
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::rtp_::TwccPacketId;
+
+    const SIZE: usize = 1200;
+
+    /// Give `c` one report of `n` packets sent at 6 Mbps and received at 1.5 Mbps, and return
+    /// the time it came. The delay rises throughout: 200 packets are enough for the trendline to
+    /// read overuse, 40 are not.
+    fn step_report(c: &mut DelayController, n: u64, acked_bitrate: Option<Bitrate>) -> Instant {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(110) + Duration::from_micros(n * 6400);
+        let records: Vec<_> = (0..n)
+            .map(|i| {
+                let sent = start + Duration::from_micros(i * 1600);
+                let at = start + Duration::from_millis(55) + Duration::from_micros(i * 6400);
+                TwccSendRecord::test_new(TwccPacketId::new(i), sent, SIZE, now, Some(at))
+            })
+            .collect();
+        let acked: Vec<_> = records
+            .iter()
+            .map(|r| AckedPacket {
+                seq_no: r.seq(),
+                size: r.size().into(),
+                local_send_time: r.local_send_time(),
+                remote_recv_time: r.remote_recv_time().unwrap(),
+                local_recv_time: now,
+            })
+            .collect();
+        let records: Vec<_> = records.iter().collect();
+        c.update(&records, &acked, acked_bitrate, None, now);
+        assert_eq!(c.received_rate(), Some(Bitrate::kbps(1500)));
+        now
+    }
+
+    fn estimate(c: &DelayController) -> Bitrate {
+        c.last_estimate().unwrap()
+    }
+
+    #[test]
+    fn overuse_decreases_from_the_lower_of_the_acknowledged_and_the_received_rate() {
+        // 0.85 times the received 1.5 Mbps, and 0.85 times the acknowledged 1 Mbps.
+        for (acked, expected) in [(5000, 1275), (1000, 850)] {
+            let mut c = DelayController::new(Bitrate::mbps(10));
+            step_report(&mut c, 200, Some(Bitrate::kbps(acked)));
+            assert!(c.is_overusing());
+            assert_eq!(estimate(&c), Bitrate::kbps(expected), "{acked} kbps acked");
+        }
+    }
+
+    #[test]
+    fn a_timeout_after_the_report_decreases_from_the_received_rate() {
+        // With no acknowledged bitrate at the report, the first decrease is on the timeout.
+        let mut c = DelayController::new(Bitrate::mbps(10));
+        let now = step_report(&mut c, 200, None);
+        assert_eq!(estimate(&c), Bitrate::mbps(10));
+        c.handle_timeout(Some(Bitrate::mbps(5)), now + UPDATE_INTERVAL);
+        assert_eq!(estimate(&c), Bitrate::kbps(1275));
+    }
+
+    #[test]
+    fn without_overuse_the_received_rate_is_not_used() {
+        // The estimate may grow to 1.5 times the acknowledged 5 Mbps. Limited by the received
+        // 1.5 Mbps it would stay at 3 Mbps.
+        let mut c = DelayController::new(Bitrate::mbps(3));
+        step_report(&mut c, 40, Some(Bitrate::mbps(5)));
+        assert!(!c.is_overusing());
+        assert!(estimate(&c) > Bitrate::mbps(3), "{}", estimate(&c));
+    }
+}
