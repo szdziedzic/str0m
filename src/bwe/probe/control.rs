@@ -249,7 +249,7 @@ impl ProbeControl {
             || self.maybe_exponential(now, desired, estimate)
             || self.maybe_allocation(now, desired, prev_desired, estimate)
             || self.maybe_large_drop(now, desired, estimate)
-            || self.maybe_periodic_alr(now, desired)
+            || self.maybe_periodic_alr(now, desired, estimate)
             || self.maybe_stagnant(now, desired, estimate);
 
         self.update_estimate_change(now, estimate);
@@ -379,7 +379,7 @@ impl ProbeControl {
         true
     }
 
-    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate) -> bool {
+    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
         // Don't interfere with initial probing phase.
         if self.is_during_initial(now) {
             return false;
@@ -395,10 +395,10 @@ impl ProbeControl {
             return false;
         }
 
-        // Periodic ALR probe at 2× desired (capped by queue_probe to 2× desired anyway).
-        // Using desired rather than estimate allows discovering higher capacity when
-        // the app wants more bandwidth than currently estimated.
-        let target = desired * self.config.further_exponential_probe_scale;
+        // WebRTC: `estimated_bitrate_ * alr_probe_scale` in `Process()`. A probe sized from desired
+        // can overflow the queue of a link far slower than desired. If the link carries more than
+        // this probe, the exponential probes that follow a good result find out how much.
+        let target = self.max_from_estimate(estimate);
         self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
         true
     }
@@ -526,12 +526,20 @@ impl ProbeControl {
             return false;
         }
 
-        // Probe at 85% of pre-drop bitrate.
-        let target = drop.bitrate_before * PROBE_FRACTION_AFTER_DROP;
+        // Probe at 85% of pre-drop bitrate, but no higher than a probe from the current estimate.
+        // WebRTC has no such limit. An estimate far above what was being sent can fall to a small
+        // part of itself when the link slows, and a probe at 85% of it fills the slower link's queue.
+        let target = (drop.bitrate_before * PROBE_FRACTION_AFTER_DROP)
+            .min(self.max_from_estimate(estimate));
         self.queue_probe(target, ProbeKind::LargeDrop, desired, now);
 
         self.large_drop = None;
         true
+    }
+
+    /// The highest rate to probe at from this estimate: 2× it, or less while loss limits it.
+    fn max_from_estimate(&self, estimate: Bitrate) -> Bitrate {
+        estimate * self.last_cause.probe_scale(&self.config)
     }
 
     fn queue_probe(&mut self, bitrate: Bitrate, kind: ProbeKind, desired: Bitrate, now: Instant) {
@@ -1126,5 +1134,66 @@ mod test {
             probe.is_some(),
             "Should continue periodic probing in ALR even when estimate >= max_bitrate"
         );
+    }
+
+    /// A probe control past its initial probes and in ALR, 2 s after the returned instant.
+    fn in_alr_at(estimate: Bitrate, desired: Bitrate) -> (ProbeControl, Instant) {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+        pc.set_desired_bitrate(desired);
+        pc.set_estimated_bitrate(estimate, BandwidthLimitedCause::DelayBasedLimited);
+        let _ = pc.handle_timeout(now);
+        let _ = pc.handle_timeout(now);
+        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+        pc.set_alr_start_time(now + Duration::from_secs(2));
+        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+        (pc, now)
+    }
+
+    #[test]
+    fn periodic_alr_probe_is_sized_from_the_estimate() {
+        for (cause, kbps) in [
+            (BandwidthLimitedCause::DelayBasedLimited, 2000.0),
+            (BandwidthLimitedCause::LossLimitedBweIncreasing, 1575.0),
+        ] {
+            let (mut pc, now) = in_alr_at(Bitrate::mbps(1), Bitrate::mbps(20));
+            pc.set_estimated_bitrate(Bitrate::mbps(1), cause);
+            let probe = pc.handle_timeout(now + Duration::from_secs(7)).unwrap();
+            let error = probe.target_bitrate().as_f64() - kbps * 1000.0;
+            assert!(error.abs() < 1.0, "{cause:?}: {error} bps off");
+        }
+    }
+
+    #[test]
+    fn periodic_alr_probe_is_capped_at_twice_desired() {
+        let (mut pc, now) = in_alr_at(Bitrate::mbps(30), Bitrate::mbps(20));
+        let probe = pc.handle_timeout(now + Duration::from_secs(7)).unwrap();
+        assert_eq!(probe.target_bitrate(), Bitrate::mbps(40));
+    }
+
+    #[test]
+    fn a_good_periodic_alr_probe_is_followed_by_a_larger_one() {
+        let (mut pc, now) = in_alr_at(Bitrate::mbps(1), Bitrate::mbps(20));
+        assert!(pc.handle_timeout(now + Duration::from_secs(7)).is_some());
+
+        let result = now + Duration::from_millis(7100);
+        pc.set_estimated_bitrate(Bitrate::mbps(2), BandwidthLimitedCause::DelayBasedLimited);
+        let probe = pc.handle_timeout(result).unwrap();
+        assert_eq!(probe.target_bitrate(), Bitrate::mbps(4));
+    }
+
+    #[test]
+    fn large_drop_probe_is_at_most_twice_the_estimate() {
+        for (cause, kbps) in [
+            (BandwidthLimitedCause::DelayBasedLimited, 2000.0),
+            (BandwidthLimitedCause::LossLimitedBweIncreasing, 1575.0),
+        ] {
+            let (mut pc, now) = in_alr_at(Bitrate::mbps(30), Bitrate::mbps(20));
+            pc.set_estimated_bitrate(Bitrate::mbps(1), cause);
+            let probe = pc.handle_timeout(now + Duration::from_secs(6)).unwrap();
+            let error = probe.target_bitrate().as_f64() - kbps * 1000.0;
+            assert!(error.abs() < 1.0, "{cause:?}: {error} bps off");
+        }
     }
 }
