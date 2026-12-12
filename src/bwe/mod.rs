@@ -588,7 +588,9 @@ mod test {
                 next_send += Duration::from_millis(if quiet { 40 } else { 4 });
             }
             if t >= next_report {
-                let arrived = unreported.iter().take_while(|r| r.remote_recv_time().unwrap() <= now);
+                let arrived = unreported
+                    .iter()
+                    .take_while(|r| r.remote_recv_time().unwrap() <= now);
                 let records: Vec<_> = unreported.drain(..arrived.count()).collect();
                 bwe.update(records.iter(), now);
                 next_report += Duration::from_millis(62);
@@ -613,6 +615,105 @@ mod test {
         assert!(overused);
         let after = probed_after.expect("a probe after the overuse ended");
         assert!(after < Duration::from_secs(6), "{after:?}");
+    }
+
+    /// Sends a 1200-byte packet every `send_every`, reported every 62 ms, for 10 s. From 4 s to 6 s
+    /// the path loses every `lose_every`th packet and its delay grows by `growth` seconds a second.
+    /// Returns each change of the cause during which the estimate did not change, and checks after
+    /// every timeout that the probe control holds the cause of that moment.
+    fn causes_that_change_while_the_estimate_holds_still(
+        send_every: Duration,
+        lose_every: Option<u64>,
+        growth: f64,
+    ) -> Vec<(BandwidthLimitedCause, BandwidthLimitedCause)> {
+        let start = Instant::now();
+        let bad = Duration::from_secs(4)..Duration::from_secs(6);
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::kbps(300));
+
+        let mut ids = 0u64..;
+        let mut unreported: Vec<TwccSendRecord> = vec![];
+        let (mut next_send, mut next_report) = (Duration::ZERO, Duration::from_millis(62));
+        let mut last: Option<(Bitrate, BandwidthLimitedCause)> = None;
+        let mut changes = vec![];
+
+        let mut t = Duration::ZERO;
+        while t < Duration::from_secs(10) {
+            let now = start + t;
+            if t >= next_send {
+                let id = ids.next().unwrap();
+                let is_bad = bad.contains(&t);
+                let extra = if is_bad {
+                    (t - bad.start).mul_f64(growth)
+                } else {
+                    Duration::ZERO
+                };
+                let arrival = now + Duration::from_millis(20) + extra;
+                let is_lost = is_bad && lose_every.is_some_and(|n| id % n == n - 1);
+                unreported.push(TwccSendRecord::test_new(
+                    TwccPacketId::new(id),
+                    now,
+                    1200,
+                    arrival,
+                    (!is_lost).then_some(arrival),
+                ));
+                bwe.on_media_sent(1200_usize.into(), now);
+                next_send += send_every;
+            }
+            if t >= next_report {
+                let due = unreported
+                    .iter()
+                    .take_while(|r| r.local_recv_time().unwrap() <= now);
+                let records: Vec<_> = unreported.drain(..due.count()).collect();
+                bwe.update(records.iter(), now);
+                next_report += Duration::from_millis(62);
+            }
+            bwe.handle_timeout(Bitrate::mbps(20), true, now);
+
+            let estimate = bwe.last_estimate().unwrap();
+            let cause = bwe.bandwidth_limited_cause();
+            assert_eq!(bwe.probe_control.last_cause(), cause, "at {t:?}");
+            if let Some((_, was)) = last.filter(|&(e, c)| e == estimate && c != cause) {
+                changes.push((was, cause));
+            }
+            last = Some((estimate, cause));
+            t += Duration::from_millis(1);
+        }
+        changes
+    }
+
+    #[test]
+    fn probe_control_is_told_when_loss_ends_and_the_estimate_holds_still() {
+        use BandwidthLimitedCause::*;
+        let send_every = Duration::from_millis(40);
+        let changes = causes_that_change_while_the_estimate_holds_still(send_every, Some(4), 0.0);
+        assert!(
+            changes.contains(&(LossLimitedBwe, DelayBasedLimited)),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn probe_control_is_told_when_overuse_begins_and_the_estimate_holds_still() {
+        use BandwidthLimitedCause::*;
+        let send_every = Duration::from_millis(4);
+        let changes = causes_that_change_while_the_estimate_holds_still(send_every, None, 0.5);
+        assert!(
+            changes.contains(&(DelayBasedLimited, DelayBasedLimitedDelayIncreased)),
+            "{changes:?}"
+        );
+    }
+
+    /// Loss begins by lowering the estimate, while overuse is still its cause. The cause passes to
+    /// loss when overuse ends with loss limiting the estimate, and then the estimate holds still.
+    #[test]
+    fn probe_control_is_told_when_loss_begins_and_the_estimate_holds_still() {
+        use BandwidthLimitedCause::*;
+        let send_every = Duration::from_millis(8);
+        let changes = causes_that_change_while_the_estimate_holds_still(send_every, Some(5), 0.1);
+        assert!(
+            changes.contains(&(DelayBasedLimitedDelayIncreased, LossLimitedBwe)),
+            "{changes:?}"
+        );
     }
 
     /// A 6 Mbps sender of 1200-byte packets, with the remote reporting every packet up to the

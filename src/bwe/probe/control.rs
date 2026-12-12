@@ -594,6 +594,11 @@ impl ProbeControl {
         not_happening()
     }
 
+    #[cfg(test)]
+    pub fn last_cause(&self) -> BandwidthLimitedCause {
+        self.last_cause
+    }
+
     fn can_probe(&self, estimate: Bitrate) -> bool {
         // Infinite estimate indicates no valid measurement yet.
         if estimate == Bitrate::INFINITY {
