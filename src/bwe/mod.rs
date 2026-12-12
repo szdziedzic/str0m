@@ -144,7 +144,8 @@ struct SendSideBandwidthEstimator {
     started_at: Option<Instant>,
     alr_detector: AlrDetector,
     link_capacity_estimator: LinkCapacityEstimator,
-    last_updated_estimate: Option<Bitrate>,
+    /// The estimate and its cause, as last given to the probe control.
+    last_updated_estimate: Option<(Bitrate, BandwidthLimitedCause)>,
 }
 
 impl SendSideBandwidthEstimator {
@@ -346,18 +347,21 @@ impl SendSideBandwidthEstimator {
         let Some(estimate) = self.last_estimate() else {
             return;
         };
-        // Did it change?
-        if self.last_updated_estimate == Some(estimate) {
+        let cause = self.bandwidth_limited_cause();
+
+        // Did either change? The probe control refuses probes on some causes. A cause that ends
+        // while the estimate holds still must reach it, or it refuses until the estimate moves,
+        // which without a probe may be never. WebRTC also passes the cause on when only the loss
+        // state or the round trip changed, in `MaybeTriggerOnNetworkChanged()`.
+        if self.last_updated_estimate == Some((estimate, cause)) {
             return;
         }
-
-        let cause = self.bandwidth_limited_cause();
 
         self.probe_control.set_estimated_bitrate(estimate, cause);
         self.alr_detector.set_estimated_bitrate(estimate);
 
         // Don't update until this changes.
-        self.last_updated_estimate = Some(estimate);
+        self.last_updated_estimate = Some((estimate, cause));
     }
 
     fn bandwidth_limited_cause(&self) -> BandwidthLimitedCause {
@@ -546,6 +550,69 @@ mod test {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn probing_resumes_when_overuse_ends_and_the_estimate_holds_still() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(1);
+        let desired = Bitrate::mbps(20);
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(2));
+
+        // 1200-byte packets, reported every 62 ms. For the first 5 s, 2.4 Mbps on a path whose
+        // delay starts to grow at 4 s, which reads as overuse. Then 240 kbps on a steady path: the
+        // estimate is over 1.5 times that, so it does not rise.
+        let quiet_from = Duration::from_secs(5);
+        let mut ids = 0u64..;
+        let mut unreported: Vec<TwccSendRecord> = vec![];
+        let (mut next_send, mut next_report) = (Duration::ZERO, Duration::from_millis(62));
+        let mut overused = false;
+        let mut still: Option<(Bitrate, Duration)> = None;
+        let mut probed_after = None;
+
+        let mut t = Duration::ZERO;
+        while t < Duration::from_secs(20) && probed_after.is_none() {
+            let now = start + t;
+            if t >= next_send {
+                let quiet = t >= quiet_from;
+                let growth = t.saturating_sub(Duration::from_secs(4)).mul_f64(0.5);
+                let delay = Duration::from_millis(20) + if quiet { Duration::ZERO } else { growth };
+                unreported.push(TwccSendRecord::test_new(
+                    TwccPacketId::new(ids.next().unwrap()),
+                    now,
+                    1200,
+                    now + delay,
+                    Some(now + delay),
+                ));
+                bwe.on_media_sent(1200_usize.into(), now);
+                next_send += Duration::from_millis(if quiet { 40 } else { 4 });
+            }
+            if t >= next_report {
+                let arrived = unreported.iter().take_while(|r| r.remote_recv_time().unwrap() <= now);
+                let records: Vec<_> = unreported.drain(..arrived.count()).collect();
+                bwe.update(records.iter(), now);
+                next_report += Duration::from_millis(62);
+            }
+            let probe = bwe.handle_timeout(desired, true, now);
+
+            if bwe.is_overusing() {
+                overused = true;
+                still = None;
+            } else if overused && t > quiet_from + Duration::from_secs(1) {
+                let estimate = bwe.last_estimate().unwrap();
+                let &mut (held, since) = still.get_or_insert((estimate, t));
+                if probe.is_some() {
+                    probed_after = Some(t - since);
+                } else {
+                    assert_eq!(estimate, held, "the estimate has to hold still, at {t:?}");
+                }
+            }
+            t += tick;
+        }
+
+        assert!(overused);
+        let after = probed_after.expect("a probe after the overuse ended");
+        assert!(after < Duration::from_secs(6), "{after:?}");
     }
 
     /// A 6 Mbps sender of 1200-byte packets, with the remote reporting every packet up to the
