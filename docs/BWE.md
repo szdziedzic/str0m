@@ -458,7 +458,8 @@ packet bursts, preventing probes from overwhelming receiver buffers with
 back-to-back packets—even high-speed networks need time to process and
 feedback packet arrivals. When requesting padding for a burst, the state
 asks for `burst_bytes = target_bitrate × min_probe_delta`, and for what
-earlier wakes that came late left owed, up to three bursts in one request.
+earlier wakes that came late left owed, up to three bursts in one request
+but no less than one padding packet of 240 bytes.
 Packets already queued are paced by the bytes sent and the target bitrate
 alone, as in WebRTC's `BitrateProber::CalculateNextProbeTime`. So a timer
 that fires a few milliseconds late hardly lowers the rate at which the probe

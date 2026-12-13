@@ -167,12 +167,13 @@ fn no_padding_is_left_over_when_media_completes_a_probe() -> Result<(), RtcError
         let mut now = start;
         write(&mut l, 46_999, now, 240);
         let (mut packets, mut bytes) = (0, 0);
+        let mut padding_after_media = 0;
         let (mut woken_late, mut wrote) = (false, false);
         while now < start + Duration::from_millis(250) {
-            // Within the second probe, media for 25,000 of its 36,000 bytes.
+            // Within the second probe, media for more than the rest of its 36,000 bytes.
             if packets >= 96 && !wrote {
                 wrote = true;
-                for seq in 47_000..47_025 {
+                for seq in 47_000..47_031 {
                     write(&mut l, seq, now, 1_000);
                 }
             }
@@ -185,7 +186,11 @@ fn no_padding_is_left_over_when_media_completes_a_probe() -> Result<(), RtcError
                         // extensions and the tag are 44 bytes.
                         if t.contents.len() > 44 && t.contents[1] & 0x7f >= 96 {
                             packets += 1;
-                            bytes += t.contents.len() - 44;
+                            let size = t.contents.len() - 44;
+                            bytes += size;
+                            let media = t.contents[8..12] == 42_u32.to_be_bytes();
+                            padding_after_media =
+                                if media { 0 } else { padding_after_media + size };
                         }
                     }
                     Output::Event(_) => {}
@@ -198,12 +203,7 @@ fn no_padding_is_left_over_when_media_completes_a_probe() -> Result<(), RtcError
         }
 
         assert!(wrote && bytes >= probes, "the probes did not complete");
-        // Each may end with a packet that goes beyond its size.
-        let most = probes + 2 * 1_002;
-        assert!(
-            bytes <= most,
-            "wake {late} ms late: {bytes} bytes for probes of {probes}"
-        );
+        assert_eq!(padding_after_media, 0, "bytes, after a wake {late} ms late");
     }
     Ok(())
 }
