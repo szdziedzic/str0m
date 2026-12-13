@@ -413,8 +413,9 @@ impl TwccRecvRegister {
 
                 let max = max_run.max(max_single).max(max_double);
 
-                // 2 chunk + 14 small delta + 3 padding
-                const MAX_SINGLE_SIZE: usize = 2 + 14 + 3;
+                // The loop below asks for MIN_RUN_SIZE before each packet, the last one too. So
+                // 13 small deltas and then MIN_RUN_SIZE, not 2 chunk + 14 small delta + 3 padding.
+                const MAX_SINGLE_SIZE: usize = 13 + MIN_RUN_SIZE;
                 // 2 chunk + 7 large delta  + 3 padding
                 const MAX_DOUBLE_SIZE: usize = 2 + 14 + 3;
 
@@ -1902,6 +1903,43 @@ mod test {
         assert_eq!(report.status_count, 2);
         assert_eq!(report.chunks, vec![Run(ReceivedSmallDelta, 2)]);
         assert_eq!(report.delta, vec![Small(48), Small(48)]);
+    }
+
+    #[test]
+    fn a_full_single_vector_is_not_chosen_one_byte_short() {
+        let mut reg = TwccRecvRegister::new(100);
+        let now = Instant::now();
+
+        // 14 statuses, 13 of them received: one vector chunk, if all 14 fit.
+        for seq in (0..=12).chain([14]) {
+            reg.update_seq(seq.into(), now);
+        }
+
+        // 39 bytes leave 19 after the fixed fields, which is one too few.
+        let report = reg.build_report(39).unwrap();
+        assert_eq!(report.chunks, vec![Run(ReceivedSmallDelta, 13)]);
+        assert_eq!(report.status_count, 13);
+        assert_eq!(report.delta.len(), 13);
+
+        // The last packet is in the next report.
+        let report = reg.build_report(39).unwrap();
+        assert_eq!((report.base_seq, report.status_count), (14, 1));
+    }
+
+    #[test]
+    fn a_full_single_vector_fits_in_40_bytes() {
+        let mut reg = TwccRecvRegister::new(100);
+        let now = Instant::now();
+        for seq in (0..=12).chain([14]) {
+            reg.update_seq(seq.into(), now);
+        }
+
+        let report = reg.build_report(40).unwrap();
+        assert_eq!(report.chunks.len(), 1);
+        assert!(matches!(report.chunks[0], VectorSingle(_, 14)));
+        assert_eq!(report.status_count, 14);
+        let mut buf = vec![0; 100];
+        assert!(report.write_to(&mut buf) <= 40);
     }
 
     #[test]
