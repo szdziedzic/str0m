@@ -90,6 +90,10 @@ pub(crate) struct Session {
 
     srtp_rx: Option<SrtpContext>,
     srtp_tx: Option<SrtpContext>,
+
+    /// RTCP datagrams that were authenticated and not replays.
+    pub(crate) rtcp_received: u64,
+
     last_nack: Instant,
     last_twcc: Instant,
     twcc: u64,
@@ -197,6 +201,7 @@ impl Session {
 
             srtp_rx: None,
             srtp_tx: None,
+            rtcp_received: 0,
             last_nack: already_happened(),
             last_twcc: already_happened(),
             twcc: 0,
@@ -917,6 +922,7 @@ impl Session {
     fn handle_rtcp(&mut self, now: Instant, buf: &[u8], wake: &mut Wake) -> Option<()> {
         let srtp: &mut SrtpContext = self.srtp_rx.as_mut()?;
         let unprotected = srtp.unprotect_rtcp(buf)?;
+        self.rtcp_received += 1;
 
         Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
         let mut need_configure_pacer = false;

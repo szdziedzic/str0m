@@ -72,6 +72,7 @@ impl SrtpContext {
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
+                    srtcp_replay: SrtcpReplay::default(),
                 }
             }
             SrtpProfile::AEAD_AES_128_GCM => {
@@ -88,6 +89,7 @@ impl SrtpContext {
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
+                    srtcp_replay: SrtcpReplay::default(),
                 }
             }
             SrtpProfile::AEAD_AES_256_GCM => {
@@ -104,6 +106,7 @@ impl SrtpContext {
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
+                    srtcp_replay: SrtcpReplay::default(),
                 }
             }
             _ => panic!("Unexpected SRTP profile: {profile:?}"),
@@ -147,6 +150,7 @@ impl SrtpContext {
             sha1_hmac_provider: provider.sha1_hmac_provider,
             rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
             decrypt_warnings: DecryptWarnings::default(),
+            srtcp_replay: SrtcpReplay::default(),
         }
     }
 
@@ -187,6 +191,7 @@ impl SrtpContext {
             sha1_hmac_provider: provider.sha1_hmac_provider,
             rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
             decrypt_warnings: DecryptWarnings::default(),
+            srtcp_replay: SrtcpReplay::default(),
         }
     }
 }
@@ -205,6 +210,42 @@ pub struct SrtpContext {
     /// to `unprotect_rtp` so we don't allocate a fresh `Vec` per packet.
     rx_scratch: Vec<u8>,
     decrypt_warnings: DecryptWarnings,
+    /// The SRTCP packets already accepted.
+    srtcp_replay: SrtcpReplay,
+}
+
+/// How many sender SSRCs [`SrtcpReplay`] remembers.
+///
+/// Packets of further SSRCs are refused: forgetting an SSRC would let its packets be replayed.
+const MAX_SRTCP_SSRCS: usize = 300;
+
+/// Replay protection for received SRTCP (RFC 3711 section 3.3.2): for each sender SSRC, the
+/// highest index accepted, and which of the 64 indexes up to it have been.
+#[derive(Debug, Default)]
+struct SrtcpReplay(Vec<(u32, u32, u64)>);
+
+impl SrtcpReplay {
+    /// Records an authenticated packet. False if it was accepted before, is too old to tell, or
+    /// comes from one SSRC too many.
+    fn accept(&mut self, ssrc: u32, index: u32) -> bool {
+        let Some((_, highest, seen)) = self.0.iter_mut().find(|(s, ..)| *s == ssrc) else {
+            if self.0.len() >= MAX_SRTCP_SSRCS {
+                return false;
+            }
+            self.0.push((ssrc, index, 1));
+            return true;
+        };
+        if index > *highest {
+            *seen = seen.checked_shl(index - *highest).unwrap_or(0);
+            *highest = index;
+        }
+        let Some(bit) = 1_u64.checked_shl(*highest - index) else {
+            return false;
+        };
+        let new = *seen & bit == 0;
+        *seen |= bit;
+        new
+    }
 }
 
 /// SrtpContext contains cipher contexts that can't observe broken invariants after a panic.
@@ -551,6 +592,35 @@ impl SrtpContext {
         }
     }
 
+    /// `None` if the packet fails authentication, or [`SrtcpReplay`] refuses it.
+    pub fn unprotect_rtcp(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
+        let unprotected = self.unprotect_rtcp_any_index(buf)?;
+        let (ssrc, index) = self.srtcp_ssrc_and_index(buf)?;
+        if !self.srtcp_replay.accept(ssrc, index) {
+            trace!(
+                "Drop SRTCP, replayed or of too many SSRCs: {} {}",
+                ssrc, index
+            );
+            return None;
+        }
+        Some(unprotected)
+    }
+
+    /// The sender SSRC and SRTCP index, both in the clear. Assumes no MKI.
+    fn srtcp_ssrc_and_index(&self, buf: &[u8]) -> Option<(u32, u32)> {
+        // The index follows the tag in the AEAD profiles (RFC 7714 section 9.2) and comes before
+        // it in the others.
+        let after_index = match self.rtcp {
+            Derived::Aes128CmSha1_80 { .. } => Aes128CmSha1_80::HMAC_TAG_LEN,
+            Derived::AeadAes128Gcm { .. } | Derived::AeadAes256Gcm { .. } => 0,
+        };
+        let end = buf.len().checked_sub(after_index)?;
+        let index = buf.get(end.checked_sub(SRTCP_INDEX_LEN)?..end)?;
+        let ssrc = buf.get(4..SRTCP_HEADER_LEN)?;
+        let read = |b: &[u8]| b.try_into().ok().map(u32::from_be_bytes);
+        Some((read(ssrc)?, read(index)? & 0x7fff_ffff))
+    }
+
     // SRTCP layout
     // ["header", ssrc, payload, ["header", ssrc, payload], ...], ssrtcp_index, tag]
     //
@@ -559,7 +629,7 @@ impl SrtpContext {
     //
     //                  |--------------------------------------|
     //                              encrypted (aes)
-    pub fn unprotect_rtcp(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
+    fn unprotect_rtcp_any_index(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
         match &mut self.rtcp {
             Derived::Aes128CmSha1_80 { key, salt, dec, .. } => {
                 if buf.len() < SRTCP_HEADER_LEN + SRTCP_INDEX_LEN + Aes128CmSha1_80::HMAC_TAG_LEN {
@@ -1048,6 +1118,73 @@ mod test {
     }
 
     #[test]
+    fn srtcp_is_accepted_once_and_not_when_older_than_the_window() {
+        for profile in [
+            SrtpProfile::AES128_CM_SHA1_80,
+            SrtpProfile::AEAD_AES_128_GCM,
+            SrtpProfile::AEAD_AES_256_GCM,
+        ] {
+            let crypto = crate::crypto::test_default_provider();
+            let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
+            let mut tx = SrtpContext::new(crypto, profile, &mat, true);
+            let mut rx = SrtpContext::new(crypto, profile, &mat, true);
+            let report = |ssrc| [0x80, 201, 0, 1, 0, 0, 0, ssrc];
+            let sent: Vec<_> = (0..100).map(|_| tx.protect_rtcp(&report(1))).collect();
+
+            // Out of order, then again.
+            for i in [1, 0, 5, 3] {
+                assert_eq!(rx.unprotect_rtcp(&sent[i]).unwrap(), report(1));
+            }
+            for i in [1, 0, 5, 3] {
+                assert!(rx.unprotect_rtcp(&sent[i]).is_none(), "{profile:?} {i}");
+            }
+            assert!(rx.unprotect_rtcp(&sent[4]).is_some());
+
+            // A forged index moves nothing: 99 is still accepted after it.
+            let mut forged = sent[99].clone();
+            let tag = match profile {
+                SrtpProfile::AES128_CM_SHA1_80 => Aes128CmSha1_80::HMAC_TAG_LEN,
+                _ => 0,
+            };
+            let index = forged.len() - tag - SRTCP_INDEX_LEN;
+            forged[index + 1] ^= 1;
+            assert!(rx.unprotect_rtcp(&forged).is_none());
+
+            // The window is the newest 64 indexes: 99 down to 36.
+            assert!(rx.unprotect_rtcp(&sent[99]).is_some());
+            assert!(rx.unprotect_rtcp(&sent[99]).is_none());
+            assert!(rx.unprotect_rtcp(&sent[36]).is_some());
+            assert!(rx.unprotect_rtcp(&sent[36]).is_none());
+            assert!(rx.unprotect_rtcp(&sent[35]).is_none());
+
+            // Each SSRC has its own window. This library numbers the packets of all its SSRCs from
+            // one counter, and libsrtp those of each SSRC from 0, so a second context plays the
+            // second SSRC.
+            let mut tx = SrtpContext::new(crypto, profile, &mat, true);
+            for _ in 0..2 {
+                let other = tx.protect_rtcp(&report(2));
+                assert!(rx.unprotect_rtcp(&other).is_some(), "{profile:?}");
+                assert!(rx.unprotect_rtcp(&other).is_none());
+            }
+            assert!(rx.unprotect_rtcp(&sent[98]).is_some());
+        }
+    }
+
+    #[test]
+    fn srtcp_of_new_ssrcs_is_refused_once_the_replay_check_remembers_its_limit() {
+        let mut replay = SrtcpReplay::default();
+        let limit = MAX_SRTCP_SSRCS as u32;
+        for ssrc in 0..limit {
+            assert!(replay.accept(ssrc, 0));
+        }
+        assert!(!replay.accept(limit, 0));
+        // Those it remembers go on, and their old packets stay refused.
+        assert!(replay.accept(0, 1));
+        assert!(!replay.accept(0, 0));
+        assert!(replay.accept(limit - 1, 1));
+    }
+
+    #[test]
     fn aead_128_decryption_warnings_are_rate_limited() {
         for rtcp_first in [false, true] {
             check_decryption_warning_rate_limit(SrtpProfile::AEAD_AES_128_GCM, rtcp_first);
@@ -1116,7 +1253,8 @@ mod test {
 
             // Successful packets do not reset the warning budget or failure counts.
             assert!(context.unprotect_rtp(&valid_rtp, &header, 1).is_some());
-            assert!(context.unprotect_rtcp(&valid_rtcp).is_some());
+            let next_rtcp = context.protect_rtcp(&plaintext_rtcp);
+            assert!(context.unprotect_rtcp(&next_rtcp).is_some());
             assert!(context.unprotect_rtp(&rtp, &header, 1).is_none());
             assert!(context.unprotect_rtcp(&rtcp).is_none());
             assert_eq!(

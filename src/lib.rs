@@ -2206,6 +2206,16 @@ impl Rtc {
         Ok(())
     }
 
+    /// How many RTCP datagrams this instance has taken from the remote peer: those that were
+    /// authenticated and not received before.
+    ///
+    /// A datagram's source address can be forged and its bytes replayed, so a caller that wants to
+    /// know whether the peer is still there compares this count before and after
+    /// [`Rtc::handle_input()`].
+    pub fn rtcp_received(&self) -> u64 {
+        self.session.rtcp_received
+    }
+
     /// Obtain handle for writing to a data channel.
     ///
     /// This is first available when a [`ChannelId`] is advertised via [`Event::ChannelOpen`].

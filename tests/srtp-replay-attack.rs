@@ -93,6 +93,7 @@ pub fn srtp_replay_attack_rtp_mode() -> Result<(), RtcError> {
         })
         .collect();
     assert_eq!(rtp.len(), EXPECTED_PACKETS);
+    assert!(l.rtc.rtcp_received() > 0 && r.rtc.rtcp_received() > 0);
     Ok(())
 }
 
@@ -189,6 +190,7 @@ pub fn srtp_replay_attack_frame_mode() -> Result<(), RtcError> {
         })
         .collect();
     assert_eq!(media.len(), EXPECTED_PACKETS);
+    assert!(l.rtc.rtcp_received() > 0 && r.rtc.rtcp_received() > 0);
     Ok(())
 }
 
@@ -211,6 +213,24 @@ pub fn progress_with_replay(
             }
             Output::Transmit(v) => {
                 let data = v.contents;
+                // RTCP by the first bytes, which SRTCP leaves in the clear (RFC 5761 section 4).
+                let is_rtcp = (128..192).contains(&data[0]) && (192..224).contains(&data[1]);
+                let received = t.rtc.rtcp_received();
+                if is_rtcp {
+                    let mut forged = data.to_vec();
+                    *forged.last_mut().unwrap() ^= 1;
+                    let input = Input::Receive(
+                        f.last,
+                        Receive {
+                            proto: v.proto,
+                            source: v.source,
+                            destination: v.destination,
+                            contents: (&*forged).try_into().unwrap(),
+                        },
+                    );
+                    t.span.in_scope(|| t.rtc.handle_input(input)).unwrap();
+                    assert_eq!(t.rtc.rtcp_received(), received, "forged RTCP counted");
+                }
                 for _ in 0..replay {
                     let input = Input::Receive(
                         f.last,
@@ -222,6 +242,8 @@ pub fn progress_with_replay(
                         },
                     );
                     t.span.in_scope(|| t.rtc.handle_input(input)).unwrap();
+                    // The first copy counts, and the later ones do not.
+                    assert_eq!(t.rtc.rtcp_received(), received + u64::from(is_rtcp));
                 }
             }
             Output::Event(v) => {
