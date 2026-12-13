@@ -33,6 +33,10 @@ const DRIFT_FALL: f64 = 0.5;
 /// With the delay margin on: overuse needs the delay above its floor by at least this many times
 /// its largest fall.
 const FALL_MARGIN: f64 = 2.0;
+/// With the delay margin on: an observation received more than this after the newest one is
+/// forgotten. Reordering makes far smaller steps back in receive time. A larger one comes from a
+/// receive time that was reported wrongly, or from a receiver's clock that was set back.
+const MAX_STEP_BACK_MS: f64 = 1_000.0;
 
 pub struct TrendlineEstimator {
     /// The window size in packets
@@ -164,6 +168,10 @@ impl TrendlineEstimator {
         let remote_recv_time = last_remote_recv_time - zero_time;
         let remote_recv_time_ms = remote_recv_time.as_secs_f64() * 1000.0;
         if self.delay_margin {
+            // An entry from far ahead would stay at the front until receive times catch up with
+            // it, and keep every later entry behind it.
+            self.levels
+                .retain(|(t, _)| *t <= remote_recv_time_ms + MAX_STEP_BACK_MS);
             self.levels
                 .push_back((remote_recv_time_ms, self.accumulated_delay));
             // Trimmed from the front in the order observed: a group observed out of remote time
@@ -399,7 +407,10 @@ struct Overuse {
 
 #[cfg(test)]
 mod test {
+    use super::super::super::AckedPacket;
+    use super::super::arrival_group::ArrivalGroupAccumulator;
     use super::*;
+    use crate::rtp_::DataSize;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -780,6 +791,74 @@ mod test {
             );
         }
         assert_eq!(estimator.levels.len(), 21);
+    }
+
+    #[test]
+    fn a_receive_time_far_ahead_does_not_hold_the_levels() {
+        // A packet each 60 fps frame on a drifting delay for 35 s. With `jump`, the frame at 5 s
+        // has a second packet, reported as received at 1,000 s.
+        let base = Instant::now() + Duration::from_secs(1);
+        let at = |ms: f64| base + Duration::from_micros((ms * 1000.0) as u64);
+        let run = |jump: bool| {
+            let mut groups = ArrivalGroupAccumulator::default();
+            let mut estimator = with_margin(true);
+            let mut seq = 0;
+            let mut readings = vec![];
+            for n in 0..35 * 60 {
+                let sent = f64::from(n) * 1000.0 / 60.0;
+                let received = sent + 100.0 + drift(sent);
+                let mut packets = vec![(sent, received)];
+                if jump && n == 5 * 60 {
+                    packets.push((sent + 1.0, 1_000_000.0));
+                }
+                for (sent, received) in packets {
+                    seq += 1;
+                    let variation = groups.accumulate_packet(&AckedPacket {
+                        seq_no: seq.into(),
+                        size: DataSize::bytes(1200),
+                        local_send_time: at(sent),
+                        remote_recv_time: at(received),
+                        local_recv_time: at(sent + 200.0),
+                    });
+                    if let Some(variation) = variation {
+                        estimator.add_delay_observation(variation, at(sent + 200.0));
+                    }
+                }
+                readings.push((estimator.levels.len(), estimator.delay_left_its_range()));
+            }
+            readings
+        };
+        let (without, with) = (run(false), run(true));
+        assert!(
+            with.iter().all(|(kept, _)| *kept <= 605),
+            "{:?}",
+            with.last()
+        );
+        // Once the levels hold 10 s from after the jump, they are read as if it had not been.
+        assert_eq!(with[16 * 60..], without[16 * 60..]);
+    }
+
+    #[test]
+    fn the_levels_forget_only_what_was_received_over_1_s_after_the_newest() {
+        let base = Instant::now() + Duration::from_secs(1);
+        let kept = |received: &[u64]| {
+            let mut estimator = with_margin(true);
+            for ms in received {
+                let recv = base + duration_ms(*ms);
+                estimator.add_delay_observation(
+                    delay_variation(duration_ms(10), duration_ms(10), recv),
+                    recv,
+                );
+            }
+            let levels = estimator.levels.iter();
+            // The first observation is the zero of remote time.
+            levels.map(|(t, _)| *t as u64).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(&[0, 2000, 3000, 2000, 2500]),
+            [0, 2000, 3000, 2000, 2500]
+        );
+        assert_eq!(kept(&[0, 2000, 3000, 1999, 2500]), [0, 2000, 1999, 2500]);
     }
 
     fn duration_ms(ms: u64) -> Duration {
