@@ -140,6 +140,10 @@ pub struct StreamTx {
     /// Scheduled resends due to NACK or spurious padding.
     resends: VecDeque<Resend>,
 
+    /// When the oldest packet that NACKs asked for was queued for sending, since
+    /// [`StreamTx::take_oldest_nacked()`] was last called.
+    oldest_nacked: Option<Instant>,
+
     /// Requested padding, that has not been turned into packets yet.
     padding: usize,
 
@@ -383,6 +387,7 @@ impl StreamTx {
             queue_info: None,
             unpaced: None,
             resends: VecDeque::new(),
+            oldest_nacked: None,
             padding: 0,
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
@@ -564,12 +569,27 @@ impl StreamTx {
     pub fn forget_sent_packets(&mut self, now: Instant) {
         self.rtx_cache.clear();
         self.resends.clear();
+        self.oldest_nacked = None;
         if let Some(fec) = &mut self.fec {
             fec.forget();
         }
         if self.queue_info.is_some() {
             self.queue_state(now);
         }
+    }
+
+    /// When the oldest packet that the receiver asked for was queued for sending, of all NACKs
+    /// since the last call.
+    ///
+    /// A receiver asks for a packet until it arrives, so this is a lower bound for how old the
+    /// receiver's picture is: it has shown nothing newer. Every request counts, also one that is
+    /// not answered because the packet is queued already or was resent within the last round trip.
+    ///
+    /// `None` if no NACK came, or only for packets that are not in the resend cache (see
+    /// [`StreamTx::set_rtx_cache()`]): those that have left it, and those from before
+    /// [`StreamTx::forget_sent_packets()`]. Packets resent as padding do not count.
+    pub fn take_oldest_nacked(&mut self) -> Option<Instant> {
+        self.oldest_nacked.take()
     }
 
     /// Set whether this stream is unpaced or not.
@@ -1212,14 +1232,17 @@ impl StreamTx {
 
         // Schedule all resends. They will be handled on next poll_packet
         for seq_no in iter {
-            // Keep a single queued resend even if pacing delays it beyond one RTT.
-            if self.resends.iter().any(|r| r.seq_no == seq_no) {
-                continue;
-            }
             let Some(cached) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
                 // Packet was not available in RTX cache, it has probably expired.
                 continue;
             };
+            let queued_at = cached.packet.timestamp;
+            self.oldest_nacked = Some(self.oldest_nacked.map_or(queued_at, |o| o.min(queued_at)));
+
+            // Keep a single queued resend even if pacing delays it beyond one RTT.
+            if self.resends.iter().any(|r| r.seq_no == seq_no) {
+                continue;
+            }
             let resent_within_rtt = |at| now.saturating_duration_since(at) < window;
             if cached.last_resend.is_some_and(resent_within_rtt) {
                 continue;
@@ -1498,6 +1521,7 @@ impl StreamTx {
         self.queue_info = None;
         self.rtx_cache.clear();
         self.resends.clear();
+        self.oldest_nacked = None;
         self.padding = 0;
     }
 
@@ -1882,6 +1906,81 @@ mod test {
             .expect("the packet after");
         stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), later);
         assert_eq!(stream.resends.len(), 1);
+    }
+
+    #[test]
+    fn the_oldest_packet_asked_for_is_reported_once() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let codecs = CodecConfig::new_with_defaults();
+        let pt = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .expect("a default codec with RTX")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream =
+            streams.declare_stream_tx(42.into(), Some(44.into()), MidRid("vid".into(), None));
+        stream.set_rtx_cache(100, Duration::from_secs(3), None);
+        let mut buf = vec![];
+        // Packet i is queued at 10 * i ms, and the pacer sends it 5 ms later.
+        let mut send = |stream: &mut StreamTx, i: u64| {
+            let write = RtpWrite::new(pt, i.into(), 0, ms(10 * i), vec![0_u8; 1000]);
+            stream.write_rtp(write.nackable(true));
+            stream.send_queue.handle_timeout(ms(10 * i));
+            stream
+                .poll_packet(ms(10 * i + 5), &exts, None, codecs.params(), &mut buf)
+                .expect("a queued packet to send");
+        };
+        for i in 0..10 {
+            send(stream, i);
+        }
+        let nack = |stream: &mut StreamTx, pid: u16, at: Instant| {
+            stream.handle_nack([NackEntry { pid, blp: 0 }].into_iter(), at);
+        };
+        assert_eq!(stream.take_oldest_nacked(), None);
+
+        // The oldest of several requests, whatever their order, and only once.
+        for pid in [5, 2, 7] {
+            nack(stream, pid, ms(100));
+        }
+        assert_eq!(stream.take_oldest_nacked(), Some(ms(20)));
+        assert_eq!(stream.take_oldest_nacked(), None);
+
+        // A request that queues nothing counts too: 2 is queued, then just resent.
+        nack(stream, 2, ms(101));
+        assert_eq!(stream.take_oldest_nacked(), Some(ms(20)));
+        while stream.poll_packet_resend(ms(102)).is_some() {}
+        nack(stream, 2, ms(103));
+        assert!(stream.resends.is_empty());
+        assert_eq!(stream.take_oldest_nacked(), Some(ms(20)));
+
+        // Nobody asked for a packet that is resent as padding.
+        stream.pt_for_padding = Some(pt);
+        stream.generate_padding(1000);
+        let padding = stream.poll_packet_padding(ms(104)).expect("padding");
+        assert!(matches!(padding.kind, NextPacketKind::Resend(_)));
+        assert_eq!(stream.take_oldest_nacked(), None);
+
+        // Packets that were never sent or are forgotten are not in the cache, and a request
+        // not read yet goes with them.
+        nack(stream, 50, ms(105));
+        assert_eq!(stream.take_oldest_nacked(), None);
+        nack(stream, 3, ms(106));
+        stream.forget_sent_packets(ms(107));
+        assert_eq!(stream.take_oldest_nacked(), None);
+        nack(stream, 3, ms(108));
+        assert_eq!(stream.take_oldest_nacked(), None);
+        send(stream, 11);
+        nack(stream, 3, ms(116));
+        assert_eq!(stream.take_oldest_nacked(), None);
+        nack(stream, 11, ms(117));
+        assert_eq!(stream.take_oldest_nacked(), Some(ms(110)));
+        nack(stream, 11, ms(118));
+        stream.reset_buffers();
+        assert_eq!(stream.take_oldest_nacked(), None);
     }
 
     #[test]
