@@ -2,6 +2,7 @@
 
 //! Common utilities for Bandwidth Estimation (BWE) integration tests.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,26 @@ pub fn connect_with_bwe(initial_bitrate: Bitrate, desired_bitrate: Bitrate) -> (
     r.last = normalized_time;
 
     (l, r)
+}
+
+/// Run `run` for every seed, each on its own thread, and return the results in seed order.
+///
+/// With random loss the estimate swings, so one seed tells the swing more than the estimator:
+/// any change that moves a packet gives another estimate. Judge the [`median`] of several.
+pub fn for_seeds<T: Send>(seeds: RangeInclusive<u64>, run: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let run = &run;
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = seeds.map(|seed| scope.spawn(move || run(seed))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    })
+}
+
+/// The median; of an even number of values, the mean of the middle two.
+pub fn median(values: impl IntoIterator<Item = Bitrate>) -> Bitrate {
+    let mut values: Vec<f64> = values.into_iter().map(|v| v.as_f64()).collect();
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    Bitrate::bps(((values[(values.len() - 1) / 2] + values[middle]) / 2.0) as u64)
 }
 
 /// Extract the last BWE estimate from events.

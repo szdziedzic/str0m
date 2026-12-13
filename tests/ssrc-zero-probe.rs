@@ -117,6 +117,7 @@ fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
     );
     run(&mut l, &mut r, Duration::from_secs(3))?;
     assert_feedback_and_no_media(&l, &r);
+    let mut estimate = last_estimate(&l).unwrap();
     l.events.clear();
     r.set_netem(
         netem::NetemConfig::new()
@@ -128,14 +129,23 @@ fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
         probes(&l) < 2000,
         "capacity collapse must not cause continuous probing"
     );
+    estimate = last_estimate(&l).unwrap_or(estimate);
     l.events.clear();
+    // Faster than before, so that the estimate held from then is not enough. A probe's result that
+    // equals the estimate is no event, so the events alone do not show whether it recovered.
+    let link = Bitrate::mbps(3);
     r.set_netem(
         netem::NetemConfig::new()
-            .link(Bitrate::mbps(2), netem::DataSize::kbytes(10))
+            .link(link, netem::DataSize::kbytes(10))
             .seed(42),
     );
     run(&mut l, &mut r, Duration::from_secs(20))?;
     assert_feedback_and_no_media(&l, &r);
+    estimate = last_estimate(&l).unwrap_or(estimate);
+    assert!(
+        estimate > link * 0.6 && estimate <= link,
+        "20 s after the link came back at {link} the estimate is {estimate}"
+    );
     Ok(())
 }
 
@@ -442,6 +452,14 @@ fn run(l: &mut TestRtc, r: &mut TestRtc, duration: Duration) -> Result<(), RtcEr
         );
     }
     Ok(())
+}
+
+/// The estimate last reported. str0m reports it only when it changes.
+fn last_estimate(rtc: &TestRtc) -> Option<Bitrate> {
+    rtc.events.iter().rev().find_map(|(_, event)| match event {
+        Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => Some(*estimate),
+        _ => None,
+    })
 }
 
 fn probes(rtc: &TestRtc) -> usize {

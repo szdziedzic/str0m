@@ -5,7 +5,7 @@ use std::time::Duration;
 use netem::{Bitrate, NetemConfig};
 use str0m::RtcError;
 
-use crate::common::{BweTestContext, Step, connect_with_bwe};
+use crate::common::{BweTestContext, Step, connect_with_bwe, for_seeds, median};
 use crate::common::{init_crypto_default, init_log};
 
 // Test bitrate layers
@@ -59,44 +59,47 @@ pub const RAMP_UP_SINGLE: &[Step] = &[
         at_least: Bitrate::kbps(1_500),
     },
 ];
+
 #[test]
-pub fn bwe_cellular() -> Result<(), RtcError> {
+pub fn bwe_cellular() {
     init_log();
     init_crypto_default();
 
-    let mut plan = RAMP_UP_SINGLE.to_vec();
-    plan[0] = Step::Conditions {
-        description: "Cellular conditions",
-        config: NetemConfig::cellular().seed(42),
-    };
-    // Burst loss and jitter make ramp-up sensitive to feedback timing.
-    // Allow time to reach the mid layer with quantized TWCC receive times.
-    plan[2] = Step::Run {
-        description: "Wait for mid",
-        duration: Duration::from_secs(75),
-    };
-    // RTT-paced NACK retries can delay feedback after burst loss; let the
-    // estimator reach the existing 1 Mbps checkpoint.
-    plan[5] = Step::Run {
-        description: "Wait for top",
-        duration: Duration::from_secs(40),
-    };
+    // What is sent, what is desired, for how long, and the least the median estimate may be at
+    // the end of it. Of 100 seeds, about 1 % of draws of ten had a lower median in the first
+    // phase, and fewer in the others. Burst loss and jitter keep the estimate under the desired
+    // rate: the jitter is as long as a probe, so a probe reads lower than its rate.
+    let phases = [
+        (LAYER_LOW, LAYER_MID, 75, Bitrate::kbps(550)),
+        (LAYER_MID, LAYER_TOP, 40, Bitrate::kbps(1_100)),
+        (LAYER_TOP, LAYER_TOP, 10, Bitrate::kbps(1_900)),
+    ];
 
-    // Burst loss and jitter make the intermediate estimate conservative.
-    // Require progress beyond the mid layer; the final check still requires
-    // the full top-layer rate once media is flowing at that rate.
-    plan[6] = Step::Check {
-        description: "Check ramp toward top",
-        at_least: Bitrate::mbps(1),
-    };
+    let runs = for_seeds(1..=10, |seed| {
+        let (mut l, mut r) = connect_with_bwe(LAYER_LOW, LAYER_MID);
+        let mut ctx = BweTestContext::new(&mut l, &mut r);
+        let config = NetemConfig::cellular().seed(seed);
+        l.set_netem(config);
+        r.set_netem(config);
 
-    let (mut l, mut r) = connect_with_bwe(LAYER_LOW, LAYER_MID);
+        phases.map(|(sent, desired, secs, _)| {
+            l.bwe().set_bitrate(Bitrate::ZERO, desired);
+            ctx.set_media_send_rate(sent);
+            ctx.run_for_duration(&mut l, &mut r, Duration::from_secs(secs))
+                .unwrap()
+                .expect("a BWE estimate")
+        })
+    });
 
-    let mut ctx = BweTestContext::new(&mut l, &mut r);
-
-    ctx.run_plan(&mut l, &mut r, &plan)?;
-
-    Ok(())
+    for (i, (sent, desired, _, at_least)) in phases.into_iter().enumerate() {
+        let estimates: Vec<_> = runs.iter().map(|run| run[i]).collect();
+        let estimate = median(estimates.iter().copied());
+        assert!(
+            estimate >= at_least,
+            "sending {sent}, desired {desired}: median estimate {estimate} should be at least \
+             {at_least}, of {estimates:?}"
+        );
+    }
 }
 
 #[test]

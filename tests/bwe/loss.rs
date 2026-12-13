@@ -7,7 +7,8 @@ use str0m::bwe::Bitrate;
 use str0m::{Event, RtcError};
 
 use crate::common::TestRtc;
-use crate::common::{BweTestContext, Step, connect_with_bwe, init_crypto_default, init_log};
+use crate::common::{BweTestContext, Step, connect_with_bwe, for_seeds, median};
+use crate::common::{init_crypto_default, init_log};
 
 #[test]
 fn loss_caps_estimate_below_delay_based() -> Result<(), RtcError> {
@@ -217,46 +218,58 @@ fn received_media_bitrate(rtc: &TestRtc, event_offset: usize, duration: Duration
 }
 
 #[test]
-fn increased_delivery_raises_estimate_while_loss_continues() -> Result<(), RtcError> {
+fn increased_delivery_raises_estimate_while_loss_continues() {
     init_log();
     init_crypto_default();
 
-    let (mut l, mut r) = connect_with_bwe(Bitrate::mbps(2), Bitrate::mbps(5));
-    let mut ctx = BweTestContext::new(&mut l, &mut r);
-    ctx.set_media_send_rate(Bitrate::kbps(500));
-    r.set_netem(
-        NetemConfig::new()
-            .latency(Duration::from_millis(20))
-            .loss(RandomLoss::new(Probability::new(0.60)))
-            .link(Bitrate::mbps(5), DataSize::kbytes(100))
-            .seed(42),
-    );
-    let before = ctx
-        .run_for_duration(&mut l, &mut r, Duration::from_secs(10))?
-        .unwrap();
+    let runs = for_seeds(1..=20, |seed| {
+        let (mut l, mut r) = connect_with_bwe(Bitrate::mbps(2), Bitrate::mbps(5));
+        let mut ctx = BweTestContext::new(&mut l, &mut r);
+        ctx.set_media_send_rate(Bitrate::kbps(500));
+        r.set_netem(
+            NetemConfig::new()
+                .latency(Duration::from_millis(20))
+                .loss(RandomLoss::new(Probability::new(0.60)))
+                .link(Bitrate::mbps(5), DataSize::kbytes(100))
+                .seed(seed),
+        );
+        let before = ctx
+            .run_for_duration(&mut l, &mut r, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+
+        // Keep loss and desired bandwidth unchanged; only delivered throughput increases.
+        ctx.set_media_send_rate(Bitrate::mbps(2));
+        ctx.run_for_duration(&mut l, &mut r, Duration::from_secs(3))
+            .unwrap();
+        let offset = r.events.len();
+        let duration = Duration::from_secs(1);
+        let after = ctx
+            .run_for_duration(&mut l, &mut r, duration)
+            .unwrap()
+            .unwrap();
+        (before, after, received_media_bitrate(&r, offset, duration))
+    });
+
+    let before = median(runs.iter().map(|run| run.0));
+    let after = median(runs.iter().map(|run| run.1));
+    let delivered = median(runs.iter().map(|run| run.2));
     assert!(
         before < Bitrate::kbps(500),
-        "loss should limit the estimate: {before}"
+        "loss should limit the estimate: {before}, of {runs:?}"
     );
-
-    // Keep loss and desired bandwidth unchanged; only delivered throughput increases.
-    ctx.set_media_send_rate(Bitrate::mbps(2));
-    ctx.run_for_duration(&mut l, &mut r, Duration::from_secs(3))?;
-    let offset = r.events.len();
-    let duration = Duration::from_secs(1);
-    let after = ctx.run_for_duration(&mut l, &mut r, duration)?.unwrap();
-    let delivered = received_media_bitrate(&r, offset, duration);
     assert!(
         delivered >= Bitrate::kbps(500),
-        "delivered throughput: {delivered}"
+        "delivered throughput: {delivered}, of {runs:?}"
     );
+    // A floor, not a ratio to `before`, which varies more with the seed than `after` does. Of 100
+    // seeds, under 0.1 % of draws of twenty had a lower median.
     assert!(
-        after >= before * 1.5,
-        "estimate did not recover: {before} -> {after}"
+        after >= Bitrate::kbps(550),
+        "estimate did not recover: {before} -> {after}, of {runs:?}"
     );
     assert!(
         after >= delivered * 0.5,
-        "estimate {after} trails delivery {delivered}"
+        "estimate {after} trails delivery {delivered}, of {runs:?}"
     );
-    Ok(())
 }
