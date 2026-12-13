@@ -289,7 +289,7 @@ impl LeakyBucketPacer {
                 // Check if we're actively probing and should use probe-specific timing
                 let poll_at = if let Some(probe) = self.probe_queue.front() {
                     // During probe: use absolute time directly from probe state
-                    (probe.next_probe_time(), PacerReason::Probe1)
+                    (probe.next_queued_time(), PacerReason::Probe1)
                 } else {
                     // Normal pacing: use relative offset based on debt
                     let drain_debt_time = self.media_debt / self.adjusted_bitrate;
@@ -522,6 +522,95 @@ mod test {
                 .handle_timeout(deadline, std::iter::once(queue))
                 .is_some()
         );
+    }
+
+    /// Runs a 15 ms probe of `target` filled by padding packets of 1,000 bytes. Every wait ends
+    /// `late` after the deadline. Returns when each packet went and its size.
+    fn probe_with_late_wakes(target: Bitrate, late: Duration) -> Vec<(Duration, usize)> {
+        use crate::bwe_::ProbeKind;
+        const PACKET: usize = 1_000;
+
+        let start = Instant::now();
+        let mut now = start;
+        let mut pacer = LeakyBucketPacer::new(Bitrate::mbps(1));
+        let mut padding = 0;
+        let state = |now, padding: usize| {
+            std::iter::once(QueueState {
+                midrid: MidRid("probe".into(), None),
+                unpaced: false,
+                use_for_padding: true,
+                snapshot: QueueSnapshot {
+                    created_at: now,
+                    byte_size: padding,
+                    packet_count: padding.div_ceil(PACKET) as u32,
+                    priority: QueuePriority::Padding,
+                    ..Default::default()
+                },
+            })
+        };
+        pacer.handle_timeout(now, state(now, padding));
+        pacer.start_probe(ProbeClusterConfig::new(
+            0.into(),
+            target,
+            ProbeKind::Initial,
+        ));
+
+        let mut sent = vec![];
+        while pacer.check_probe_complete(now).is_none() {
+            if let Some(request) = pacer.handle_timeout(now, state(now, padding)) {
+                padding += request.padding;
+            }
+            if let Some((midrid, _)) = pacer.poll_queue() {
+                let size = padding.min(PACKET);
+                padding -= size;
+                pacer.register_send(now, size.into(), midrid);
+                sent.push((now - start, size));
+                continue;
+            }
+            let due = pacer.poll_timeout().0.expect("the probe is not complete");
+            if due > now {
+                now = due + late;
+            }
+            assert!(now < start + Duration::from_millis(200), "the probe hangs");
+        }
+        sent
+    }
+
+    #[test]
+    fn a_probe_makes_up_for_late_wakes() {
+        for mbps in [3, 9, 30] {
+            for late_us in [0, 365, 1_000, 2_200, 3_600] {
+                let target = Bitrate::mbps(mbps);
+                let sent = probe_with_late_wakes(target, Duration::from_micros(late_us));
+                // As the probe estimator reads it: without the last packet, from the first to it.
+                let (last, size) = *sent.last().unwrap();
+                let bytes = sent.iter().map(|s| s.1).sum::<usize>() - size;
+                let rate = bytes as f64 * 8.0 / last.as_secs_f64();
+                let share = rate / target.as_f64();
+                // Below 0.70 no larger probe follows, however much the link carries.
+                assert!(
+                    (0.75..1.1).contains(&share),
+                    "{mbps} Mbps with wakes {late_us} us late sent {share:.2} of it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_late_wake_does_not_send_all_that_the_probe_owes_at_once() {
+        let target = Bitrate::mbps(9);
+        let sent = probe_with_late_wakes(target, Duration::from_millis(20));
+        let mut at_once = 0;
+        for (i, (at, size)) in sent.iter().enumerate() {
+            at_once = if i > 0 && sent[i - 1].0 == *at {
+                at_once + size
+            } else {
+                *size
+            };
+            // 6 ms of the probe, and the packet that was still queued from the burst before.
+            let most = (target * Duration::from_millis(6)).as_bytes_usize() + 2_250;
+            assert!(at_once <= most, "{at_once} bytes at {at:?}, over {most}");
+        }
     }
 
     #[test]

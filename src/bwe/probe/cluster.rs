@@ -11,6 +11,12 @@ use crate::util::{already_happened, not_happening};
 
 const MAX_PADDING_PACKET_SIZE: DataSize = DataSize::bytes(240);
 
+/// The most that one padding request asks for, in bursts of `target_bitrate * min_probe_delta`:
+/// the burst that is due and two that late wakes left owed. With bursts 2 ms apart that makes up
+/// for a wake 4 ms late at once, and puts at most 6 ms of the probe on the link back to back.
+/// What is owed beyond it goes with the next requests.
+const MAX_BURSTS_PER_REQUEST: u64 = 3;
+
 /// Configuration for a probe cluster (the plan).
 ///
 /// This represents the immutable blueprint for a bandwidth probe: what bitrate
@@ -175,11 +181,20 @@ impl ProbeClusterState {
         &self.config
     }
 
-    /// Calculates the next probe time based on total bytes sent and target bitrate.
-    /// This naturally handles variable packet sizes (media packets can be much larger
-    /// than padding packets). Next packet can be sent when:
-    /// `now >= start_time + (bytes_sent / target_bitrate)`
+    /// When the next padding may be requested: once what was sent no longer runs ahead of the
+    /// target bitrate, and `min_probe_delta` after the last request.
     pub fn next_probe_time(&self) -> Instant {
+        let min_burst_time = self.last_padding_at + self.config.min_probe_delta();
+        self.next_queued_time().max(min_burst_time)
+    }
+
+    /// When a packet that is already queued, media or padding, goes:
+    /// `start_time + (bytes_sent / target_bitrate)`, as in libwebrtc's
+    /// `BitrateProber::CalculateNextProbeTime`. It does not wait for `min_probe_delta`, so a wake
+    /// that comes late sends all that is owed by then, and lateness does not add up over the probe.
+    /// This naturally handles variable packet sizes (media packets can be much larger
+    /// than padding packets).
+    pub fn next_queued_time(&self) -> Instant {
         let Some(started_at) = self.started_at else {
             return already_happened();
         };
@@ -191,10 +206,7 @@ impl ProbeClusterState {
         // Packet-level pacing: schedule based on bytes sent at the target bitrate.
         // next_time = start_time + (bytes_sent / target_bitrate)
         let send_duration = self.bytes_sent / self.config.target_bitrate;
-        let probe_time = started_at + send_duration;
-
-        let min_burst_time = self.last_padding_at + self.config.min_probe_delta();
-        probe_time.max(min_burst_time)
+        started_at + send_duration
     }
 
     /// Check if the probe cluster is complete.
@@ -242,12 +254,15 @@ impl ProbeClusterState {
     /// min_probe_delta` (e.g. 240 bytes / 2ms = 960 kbit/s), which would be far below the
     /// intended probe bitrate.
     ///
+    /// A request that comes late asks for what the probe owes by then as well, up to
+    /// [`MAX_BURSTS_PER_REQUEST`]. Without that each late wake lowers the rate sent: wakes 1 ms
+    /// late with bursts 2 ms apart send two thirds of the target, which reads as a link that
+    /// carries no more.
+    ///
     /// Returns `None` if it's not time to send yet, or if we've already created
     /// a padding packet for this instant.
     pub fn next_packet(&mut self, now: Instant) -> Option<DataSize> {
-        if self.started_at.is_none() {
-            self.started_at = Some(now);
-        }
+        let started_at = *self.started_at.get_or_insert(now);
 
         // Enforce min burst spacing (`min_probe_delta`) between successive padding requests.
         // (The very first burst is not gated because `last_padding_at` starts at already_happened()).
@@ -270,9 +285,14 @@ impl ProbeClusterState {
         self.last_padding_at = now;
 
         // It's time to send a new probe burst.
-        // Calculate recommended probe size as target_bitrate * min_probe_delta.
+        // Calculate recommended probe size as what is owed until the next burst is due: at least
+        // target_bitrate * min_probe_delta, since what was sent does not run ahead by now.
         let min_delta = self.config.min_probe_delta();
-        let recommended_probe_size = self.config.target_bitrate * min_delta;
+        let burst = self.config.target_bitrate * min_delta;
+        let due =
+            self.config.target_bitrate * (now.saturating_duration_since(started_at) + min_delta);
+        let owed = due.saturating_sub(self.bytes_sent);
+        let recommended_probe_size = cmp::min(owed, burst * MAX_BURSTS_PER_REQUEST);
 
         // Ensure we request at least one padding packet worth of bytes even if min_delta is 0.
         let recommended_probe_size = DataSize::bytes(cmp::max(

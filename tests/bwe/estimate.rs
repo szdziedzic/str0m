@@ -100,10 +100,11 @@ fn estimate_recovers_after_capacity_restoration() -> Result<(), RtcError> {
                 .link(Bitrate::mbps(5), DataSize::kbytes(100))
                 .seed(42),
         },
-        // Initial recovery should be via AIMD (no probes immediately after restoration)
+        // Initial recovery should be via AIMD (no probes immediately after restoration). The
+        // last probe went at 5.1 s, so one for the large drop may go from 10.1 s on.
         Step::Run {
             description: "Initial AIMD recovery period",
-            duration: Duration::from_secs(3),
+            duration: Duration::from_secs(2),
         },
         Step::AssertNoProbes {
             description: "No probes during initial AIMD recovery",
@@ -115,7 +116,7 @@ fn estimate_recovers_after_capacity_restoration() -> Result<(), RtcError> {
         // Further recovery via AIMD and eventually exponential probes
         Step::Run {
             description: "Continue recovery (slow due to low threshold)",
-            duration: Duration::from_secs(25),
+            duration: Duration::from_secs(26),
         },
         Step::Check {
             description: "Recovery remains slow (threshold adapted down)",

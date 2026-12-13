@@ -457,9 +457,13 @@ constraint. The `min_probe_delta` enforces a minimum spacing between probe
 packet bursts, preventing probes from overwhelming receiver buffers with
 back-to-back packets—even high-speed networks need time to process and
 feedback packet arrivals. When requesting padding for a burst, the state
-calculates `burst_bytes = target_bitrate × min_probe_delta` to ensure each
-burst is large enough to achieve the target rate given the spacing
-constraint.
+asks for `burst_bytes = target_bitrate × min_probe_delta`, and for what
+earlier wakes that came late left owed, up to three bursts in one request.
+Packets already queued are paced by the bytes sent and the target bitrate
+alone, as in WebRTC's `BitrateProber::CalculateNextProbeTime`. So a timer
+that fires late does not lower the rate at which the probe is sent. WebRTC
+sets no limit to what is made up at once, and discards a probe that is more
+than 10 ms late; str0m keeps it and limits each request.
 
 Completion occurs when both thresholds are met: sent bytes must equal or
 exceed `target_bitrate × target_duration`, and sent packets must equal or
