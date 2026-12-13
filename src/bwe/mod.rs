@@ -266,7 +266,7 @@ impl SendSideBandwidthEstimator {
 
         // When probe succeeds, set bandwidth directly
         if is_probe_result {
-            self.loss_controller.set_bandwidth_estimate(delay_estimate);
+            self.loss_controller.set_probe_result(delay_estimate);
         }
 
         if let Some(acked_bitrate) = acked_bitrate {

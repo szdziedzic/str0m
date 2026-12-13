@@ -176,6 +176,16 @@ impl LossController {
         self.bandwidth_estimate = bandwidth_estimate;
     }
 
+    /// Take the bandwidth a probe has just measured, and end the limit that earlier loss set.
+    ///
+    /// A hold caps the estimate at the rate from before, for up to a minute, while the state is
+    /// `Decreasing`. If the state stayed, the next observation could undo what the probe measured.
+    /// Loss in the observations still counts.
+    pub fn set_probe_result(&mut self, bandwidth: Bitrate) {
+        self.set_bandwidth_estimate(bandwidth);
+        self.set_state(LossControllerState::DelayBased);
+    }
+
     /// Update the acknowledged bitrate based on TWCC feedback.
     pub fn set_acknowledged_bitrate(&mut self, acknowledged_bitrate: Bitrate) {
         self.acknowledged_bitrate = acknowledged_bitrate;
