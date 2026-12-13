@@ -650,6 +650,14 @@ impl Streams {
         self.probe_media = media;
     }
 
+    /// The probe ended. Its padding may be queued on any stream.
+    pub(crate) fn end_probe(&mut self) {
+        self.set_probe_media(None);
+        for stream in self.streams_tx.values_mut() {
+            stream.drop_probe_padding();
+        }
+    }
+
     pub(crate) fn send_queue_states(
         &mut self,
         now: Instant,

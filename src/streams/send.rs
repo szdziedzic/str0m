@@ -147,6 +147,9 @@ pub struct StreamTx {
     /// Requested padding, that has not been turned into packets yet.
     padding: usize,
 
+    /// How much of `padding` a probe asked for. What is left of it when the probe ends is not sent.
+    probe_padding: usize,
+
     /// Dummy packet for resends. Used between poll_packet and poll_packet_padding
     blank_packet: RtpPacket,
 
@@ -389,6 +392,7 @@ impl StreamTx {
             resends: VecDeque::new(),
             oldest_nacked: None,
             padding: 0,
+            probe_padding: 0,
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
@@ -1122,6 +1126,7 @@ impl StreamTx {
                 let seq_no = self.seq_no_rtx.inc();
 
                 self.padding = self.padding.saturating_sub(pkt.payload.len());
+                self.probe_padding = self.probe_padding.min(self.padding);
 
                 return Some(NextPacket {
                     kind: NextPacketKind::Resend(orig_seq_no),
@@ -1153,6 +1158,7 @@ impl StreamTx {
             len
         };
         self.padding = self.padding.saturating_sub(charged_len);
+        self.probe_padding = self.probe_padding.min(self.padding);
 
         Some(NextPacket {
             kind: NextPacketKind::Blank(len as u8),
@@ -1457,6 +1463,21 @@ impl StreamTx {
         self.padding += padding;
     }
 
+    /// As [`Self::generate_padding`], for a probe.
+    pub(crate) fn generate_probe_padding(&mut self, padding: usize) {
+        if !self.padding_enabled() {
+            return;
+        }
+        self.padding += padding;
+        self.probe_padding += padding;
+    }
+
+    /// The probe ended: what it asked for and did not send would go out beside it.
+    pub(crate) fn drop_probe_padding(&mut self) {
+        self.padding = self.padding.saturating_sub(self.probe_padding);
+        self.probe_padding = 0;
+    }
+
     pub(crate) fn need_timeout(&self) -> bool {
         self.send_queue.need_timeout() || self.fec.as_ref().is_some_and(|f| f.need_timeout())
     }
@@ -1523,6 +1544,7 @@ impl StreamTx {
         self.resends.clear();
         self.oldest_nacked = None;
         self.padding = 0;
+        self.probe_padding = 0;
     }
 
     /// Reset this stream to use a new SSRC and optionally a new RTX SSRC.
@@ -2112,6 +2134,29 @@ mod test {
 
         let snapshot = stream.queue_state(start + ms(20)).snapshot;
         assert_eq!(snapshot.total_queue_time_origin, ms(10));
+    }
+
+    #[test]
+    fn the_end_of_a_probe_drops_only_the_padding_it_asked_for() {
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        stream.pt_for_padding = Some(97.into());
+        stream.generate_padding(240);
+        stream.generate_probe_padding(480);
+        // The padding that was there first goes first.
+        assert!(stream.poll_packet_padding(Instant::now()).is_some());
+        assert_eq!((stream.padding, stream.probe_padding), (480, 480));
+
+        stream.generate_padding(100);
+        stream.drop_probe_padding();
+        assert_eq!((stream.padding, stream.probe_padding), (100, 0));
+        stream.drop_probe_padding();
+        assert_eq!(stream.padding, 100);
     }
 
     #[test]

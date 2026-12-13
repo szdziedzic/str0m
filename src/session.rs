@@ -384,7 +384,7 @@ impl Session {
         // Check if active probe just completed
         if let Some(cluster_id) = self.pacer.check_probe_complete(now) {
             bwe.end_probe(now, cluster_id);
-            self.streams.set_probe_media(None);
+            self.streams.end_probe();
         }
         probe_media
     }
@@ -418,7 +418,11 @@ impl Session {
             .stream_tx_by_midrid(padding_request.midrid)
             .expect("pacer to use an existing stream");
 
-        stream.generate_padding(padding_request.padding);
+        if self.pacer.active_cluster().is_some() {
+            stream.generate_probe_padding(padding_request.padding);
+        } else {
+            stream.generate_padding(padding_request.padding);
+        }
     }
 
     // Use a negotiated PT and MID so browser transports can route the packet to

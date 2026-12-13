@@ -525,7 +525,8 @@ mod test {
     }
 
     /// Runs a 15 ms probe of `target` filled by padding packets of 1,000 bytes. Every wait ends
-    /// `late` after the deadline. Returns when each packet went and its size.
+    /// `late` after the deadline, except the pacer's `Immediate` one, which is no wait here: the
+    /// caller sends all that is due in one go. Returns when each packet went and its size.
     fn probe_with_late_wakes(target: Bitrate, late: Duration) -> Vec<(Duration, usize)> {
         use crate::bwe_::ProbeKind;
         const PACKET: usize = 1_000;
@@ -556,7 +557,10 @@ mod test {
         ));
 
         let mut sent = vec![];
+        let mut turns = 0;
         while pacer.check_probe_complete(now).is_none() {
+            turns += 1;
+            assert!(turns < 10_000, "the probe hangs at {:?}", now - start);
             if let Some(request) = pacer.handle_timeout(now, state(now, padding)) {
                 padding += request.padding;
             }
@@ -571,7 +575,6 @@ mod test {
             if due > now {
                 now = due + late;
             }
-            assert!(now < start + Duration::from_millis(200), "the probe hangs");
         }
         sent
     }
@@ -607,8 +610,8 @@ mod test {
             } else {
                 *size
             };
-            // 6 ms of the probe, and the packet that was still queued from the burst before.
-            let most = (target * Duration::from_millis(6)).as_bytes_usize() + 2_250;
+            // 6 ms of the probe, and the 1,250 bytes that were still queued from the first burst.
+            let most = (target * Duration::from_millis(6)).as_bytes_usize() + 1_250;
             assert!(at_once <= most, "{at_once} bytes at {at:?}, over {most}");
         }
     }

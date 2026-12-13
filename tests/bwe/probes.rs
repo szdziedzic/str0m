@@ -4,10 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netem::{DataSize, NetemConfig};
-use str0m::RtcError;
 use str0m::bwe::Bitrate;
+use str0m::rtp::RtpWrite;
+use str0m::{Input, Output, RtcError};
 
-use crate::common::{BweTestContext, Step, connect_with_bwe, init_crypto_default, init_log};
+use crate::common::{
+    BweTestContext, Step, TestRtc, connect_with_bwe, init_crypto_default, init_log,
+};
 
 #[test]
 fn initial_exponential_probes_3x_and_6x() -> Result<(), RtcError> {
@@ -137,5 +140,70 @@ fn probes_respect_max_bitrate_cap() -> Result<(), RtcError> {
     let mut ctx = BweTestContext::new(&mut l, &mut r);
     ctx.run_plan(&mut l, &mut r, &plan)?;
 
+    Ok(())
+}
+
+/// Media that arrives during a probe goes first and can complete it. The padding that the probe
+/// asked for, and more of it after a late wake, must not follow it.
+#[test]
+fn no_padding_is_left_over_when_media_completes_a_probe() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+
+    for late in [0, 4, 20] {
+        // Two probes of 15 ms, at 3 and 6 times the initial estimate: 9.6 and 19.2 Mbps.
+        let (mut l, mut r) = connect_with_bwe(Bitrate::kbps(3_200), Bitrate::mbps(30));
+        let _ctx = BweTestContext::new(&mut l, &mut r);
+        let probes = 18_000 + 36_000;
+        let pt = l.params_vp8().pt();
+        let write = |l: &mut TestRtc, seq: u64, now, size| {
+            let packet = RtpWrite::new(pt, seq.into(), 90_000, now, vec![0; size]);
+            let mut api = l.rtc.direct_api();
+            let stream = api.stream_tx(&42.into()).unwrap();
+            stream.write_rtp(packet.nackable(true));
+        };
+
+        let start = l.last;
+        let mut now = start;
+        write(&mut l, 46_999, now, 240);
+        let (mut packets, mut bytes) = (0, 0);
+        let (mut woken_late, mut wrote) = (false, false);
+        while now < start + Duration::from_millis(250) {
+            // Within the second probe, media for 25,000 of its 36,000 bytes.
+            if packets >= 96 && !wrote {
+                wrote = true;
+                for seq in 47_000..47_025 {
+                    write(&mut l, seq, now, 1_000);
+                }
+            }
+            l.rtc.handle_input(Input::Timeout(now))?;
+            now = loop {
+                match l.rtc.poll_output()? {
+                    Output::Timeout(due) => break due,
+                    Output::Transmit(t) => {
+                        // RTP: its payload types are the dynamic ones here. The header, its
+                        // extensions and the tag are 44 bytes.
+                        if t.contents.len() > 44 && t.contents[1] & 0x7f >= 96 {
+                            packets += 1;
+                            bytes += t.contents.len() - 44;
+                        }
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+            if packets >= 76 && !woken_late {
+                woken_late = true;
+                now += Duration::from_millis(late);
+            }
+        }
+
+        assert!(wrote && bytes >= probes, "the probes did not complete");
+        // Each may end with a packet that goes beyond its size.
+        let most = probes + 2 * 1_002;
+        assert!(
+            bytes <= most,
+            "wake {late} ms late: {bytes} bytes for probes of {probes}"
+        );
+    }
     Ok(())
 }

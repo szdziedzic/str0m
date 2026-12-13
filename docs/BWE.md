@@ -461,9 +461,12 @@ asks for `burst_bytes = target_bitrate × min_probe_delta`, and for what
 earlier wakes that came late left owed, up to three bursts in one request.
 Packets already queued are paced by the bytes sent and the target bitrate
 alone, as in WebRTC's `BitrateProber::CalculateNextProbeTime`. So a timer
-that fires late does not lower the rate at which the probe is sent. WebRTC
-sets no limit to what is made up at once, and discards a probe that is more
-than 10 ms late; str0m keeps it and limits each request.
+that fires a few milliseconds late hardly lowers the rate at which the probe
+is sent, if the caller sends all that is due without waiting between packets.
+WebRTC sets no limit to what is made up after a late wake, and by default
+discards a probe that is more than 10 ms late; str0m keeps it and limits each
+request. When the probe completes, the padding it asked for and did not send
+is dropped.
 
 Completion occurs when both thresholds are met: sent bytes must equal or
 exceed `target_bitrate × target_duration`, and sent packets must equal or

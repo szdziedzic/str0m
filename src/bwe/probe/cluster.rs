@@ -12,9 +12,10 @@ use crate::util::{already_happened, not_happening};
 const MAX_PADDING_PACKET_SIZE: DataSize = DataSize::bytes(240);
 
 /// The most that one padding request asks for, in bursts of `target_bitrate * min_probe_delta`:
-/// the burst that is due and two that late wakes left owed. With bursts 2 ms apart that makes up
-/// for a wake 4 ms late at once, and puts at most 6 ms of the probe on the link back to back.
-/// What is owed beyond it goes with the next requests.
+/// the burst that is due and two that late wakes left owed. With bursts 2 ms apart a request is for
+/// at most 6 ms of the probe, and makes up for a wake 4 ms late. What is owed beyond it goes with the
+/// next requests. It limits the padding asked for, not what is queued already: media, and what is
+/// left of the request before, also go as soon as they are due.
 const MAX_BURSTS_PER_REQUEST: u64 = 3;
 
 /// Configuration for a probe cluster (the plan).
