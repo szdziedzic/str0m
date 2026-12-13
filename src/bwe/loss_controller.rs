@@ -816,7 +816,19 @@ impl LossController {
         instant_limit
     }
 
+    /// The limit that the reported loss sets on its own.
+    ///
+    /// With no acknowledged bitrate there is no lower bound under it, and one observation in which
+    /// most of an opening burst was lost would cap the estimate near 100 kbps, whatever the link
+    /// carried. So the limit waits for an acknowledged bitrate, and for at most
+    /// `min_num_observations`: the acknowledged bitrate may stay unknown for long.
     fn get_instant_upper_bound(&self) -> Bitrate {
+        if !self.acknowledged_bitrate.is_valid()
+            && self.num_observations < self.config.min_num_observations
+        {
+            return self.max_bitrate;
+        }
+
         self.cached_instant_upper_bound
             .as_valid()
             .unwrap_or(self.max_bitrate)
@@ -883,6 +895,8 @@ impl LossController {
 struct Config {
     observation_window_size: usize, // minimum is 2
     observation_duration_lower_bound: Duration,
+    /// WebRTC's `MinNumObservations`. There no loss-based estimate is used before it.
+    min_num_observations: u64,
     trendline_integration_enabled: bool,
     temporal_weight_factor: f64,
     instant_upper_bound_temporal_weight_factor: f64,
@@ -1072,6 +1086,7 @@ impl Default for Config {
         Self {
             observation_window_size: 15,
             observation_duration_lower_bound: Duration::from_millis(250),
+            min_num_observations: 3,
             trendline_integration_enabled: false,
             temporal_weight_factor: 0.9,
             instant_upper_bound_temporal_weight_factor: 0.9,
@@ -1256,10 +1271,68 @@ mod test {
         );
     }
 
+    /// The estimates after each of `count` observations in which the share `loss` of the packets is
+    /// lost, from 4 Mbps. `acknowledged` is the number of observations before an acknowledged bitrate of
+    /// 1.5 Mbps is known, if it ever is.
+    fn estimates_from_a_burst(
+        loss: f64,
+        count: usize,
+        acknowledged: Option<usize>,
+    ) -> Vec<Bitrate> {
+        let mut lbc = LossController::new();
+        lbc.set_bandwidth_estimate(Bitrate::mbps(4));
+        let mut pkt_builder = PacketBuilder::new(Instant::now())
+            .with_loss(loss)
+            .num_packets(200);
+        let mut estimates = vec![];
+
+        while estimates.len() < count {
+            if acknowledged == Some(estimates.len()) {
+                lbc.set_acknowledged_bitrate(Bitrate::kbps(1_500));
+            }
+            let before = lbc.num_observations;
+            lbc.update_bandwidth_estimate(&pkt_builder.build_packets(), Bitrate::mbps(20));
+            if lbc.num_observations > before {
+                estimates.push(lbc.loss_based_result().bandwidth_estimate.unwrap());
+            }
+            pkt_builder = pkt_builder.forward_time(Duration::from_millis(260));
+        }
+
+        estimates
+    }
+
+    #[test]
+    fn loss_alone_sets_no_limit_before_an_acknowledged_bitrate() {
+        // The bitrate is known from the third observation on, as when its first window of 500 ms
+        // ends after two.
+        let estimates = estimates_from_a_burst(0.7, 3, Some(2));
+        for estimate in estimates {
+            assert!(estimate >= Bitrate::kbps(1_500), "{estimate}");
+        }
+    }
+
+    #[test]
+    fn loss_alone_sets_a_limit_from_the_third_observation() {
+        // No acknowledged bitrate ever. The first two observations may not cap the estimate, and
+        // the third has to.
+        let estimates = estimates_from_a_burst(0.7, 3, None);
+        assert!(estimates[0] > Bitrate::mbps(3), "{}", estimates[0]);
+        assert!(estimates[1] > Bitrate::mbps(3), "{}", estimates[1]);
+        assert!(estimates[2] < Bitrate::kbps(200), "{}", estimates[2]);
+    }
+
+    #[test]
+    fn an_acknowledged_bitrate_lets_the_first_observation_set_a_limit() {
+        let estimates = estimates_from_a_burst(0.15, 1, Some(0));
+        assert_eq!(estimates, [Bitrate::kbps(1_500)]);
+    }
+
     #[test]
     fn hold_rate_not_lower_than_acked_rate() {
         // WebRTC's HoldRateNotLowerThanAckedRate: increased throughput lifts an active HOLD.
         let mut lbc = LossController::new();
+        // As WebRTC's tests of this estimator: loss sets a limit from the first observation.
+        lbc.config.min_num_observations = 1;
         lbc.set_bandwidth_estimate(Bitrate::kbps(2500));
         let mut pkt_builder = PacketBuilder::new(Instant::now())
             .with_loss(0.5)
@@ -1322,6 +1395,8 @@ mod test {
     fn lower_bound_can_start_increasing_state() {
         // WebRTC's HasIncreaseStateBecauseOfLowerBound, using the default factor of 1.0.
         let mut lbc = LossController::new();
+        // As WebRTC's tests of this estimator: loss sets a limit from the first observation.
+        lbc.config.min_num_observations = 1;
         lbc.config.candidate_factor = [1.0; 3];
         lbc.config.append_acknowledged_rate_candidate = false;
         lbc.config.append_delay_based_estimate_candidate = false;
