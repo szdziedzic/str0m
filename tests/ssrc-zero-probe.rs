@@ -149,6 +149,67 @@ fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
     Ok(())
 }
 
+/// A still screen sends so little that only probes raise the estimate. Loss on a slow link leaves a
+/// hold, and each hold is longer than the last, so a probe's result has to end it.
+#[test]
+fn a_still_screen_finds_the_link_again_after_loss_on_a_slow_one() {
+    // Whether a hold catches the climb depends on where the probes fall when the link slows.
+    let warm = [
+        10_000, 11_300, 12_100, 13_600, 14_900, 16_200, 17_700, 18_400,
+    ];
+    let estimates = warm.map(|ms| {
+        std::thread::spawn(move || still_screen_after_a_slow_link(Duration::from_millis(ms)))
+    });
+    let estimates = estimates.map(|run| run.join().unwrap().unwrap());
+    assert!(
+        estimates.iter().all(|e| *e > Bitrate::mbps(5)),
+        "60 s after a 12 Mbit/s link came back: {estimates:?}"
+    );
+}
+
+fn still_screen_after_a_slow_link(warm: Duration) -> Result<Bitrate, RtcError> {
+    let (mut l, mut r) = peers(true);
+    let (mid, ssrc) = ("vid".into(), 42.into());
+    l.direct_api().declare_media(mid, MediaKind::Video);
+    l.direct_api()
+        .declare_stream_tx(ssrc, Some(44.into()), mid, None);
+    r.direct_api().declare_media(mid, MediaKind::Video);
+    r.direct_api()
+        .expect_stream_rx(ssrc, Some(44.into()), mid, None);
+    l.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(13_300));
+    let pt = l.params_vp8().pt();
+    let link = |rate, queue| {
+        netem::NetemConfig::new()
+            .link(rate, netem::DataSize::kbytes(queue))
+            .latency(Duration::from_millis(10))
+            .seed(42)
+    };
+    let good = link(Bitrate::mbps(12), 100);
+    let slow = link(Bitrate::mbps(1), 2);
+    let (mut seq, mut estimate) = (0_u64, Bitrate::ZERO);
+    for (config, phase) in [
+        (good, warm),
+        (slow, Duration::from_secs(15)),
+        (good, Duration::from_secs(60)),
+    ] {
+        r.set_netem(config);
+        let end = l.last + phase;
+        while l.last < end {
+            seq += 1;
+            let (now, time) = (l.last, seq as u32 * 18_000);
+            l.direct_api()
+                .stream_tx(&ssrc)
+                .unwrap()
+                .write_rtp(RtpWrite::new(pt, seq.into(), time, now, vec![1; 345]));
+            run(&mut l, &mut r, Duration::from_millis(200))?;
+            estimate = last_estimate(&l).unwrap_or(estimate);
+            l.events.clear();
+            r.events.clear();
+        }
+    }
+    Ok(estimate)
+}
+
 #[test]
 fn sdp_without_transport_sequence_extension_does_not_probe() -> Result<(), RtcError> {
     let (mut l, mut r) = peers(false);
