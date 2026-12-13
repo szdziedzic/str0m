@@ -818,10 +818,14 @@ impl LossController {
 
     /// The limit that the reported loss sets on its own.
     ///
-    /// With no acknowledged bitrate there is no lower bound under it, and one observation in which
+    /// With no acknowledged bitrate the lower bound under it is 1 kbps, and one observation in which
     /// most of an opening burst was lost would cap the estimate near 100 kbps, whatever the link
     /// carried. So the limit waits for an acknowledged bitrate, and for at most
     /// `min_num_observations`: the acknowledged bitrate may stay unknown for long.
+    ///
+    /// Both come from feedback. If it stops before either, the estimate stays where it is, as it
+    /// does in any case when feedback stops before the first observation. What to send to a peer
+    /// that has gone silent is for the application to decide.
     fn get_instant_upper_bound(&self) -> Bitrate {
         if !self.acknowledged_bitrate.is_valid()
             && self.num_observations < self.config.min_num_observations
@@ -895,7 +899,7 @@ impl LossController {
 struct Config {
     observation_window_size: usize, // minimum is 2
     observation_duration_lower_bound: Duration,
-    /// WebRTC's `MinNumObservations`. There no loss-based estimate is used before it.
+    /// WebRTC's `MinNumObservations`. Its `LossBasedBweV2` reports no estimate before it.
     min_num_observations: u64,
     trendline_integration_enabled: bool,
     temporal_weight_factor: f64,

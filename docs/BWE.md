@@ -299,12 +299,13 @@ bound, with a minimum of 1 kbps. This prevents sustained loss from driving
 the estimate toward zero despite evidence that packets are still being
 delivered.
 
-Until that throughput is known nothing holds the estimate up, and the first
-observation of an opening burst that a narrow link mostly drops would cap it
-near 100 kbps. So the bound that loss sets on its own (`100 kbps / (loss -
-0.05)`) waits for the acknowledged throughput, or for the third observation if
-it stays unknown. WebRTC waits for three observations before it uses any
-loss-based estimate.
+Until that throughput is known only the minimum holds the estimate up, and the
+first observation of an opening burst that a narrow link mostly drops would
+cap it near 100 kbps. So the bound that loss sets on its own (`100 kbps /
+(loss - 0.05)`) waits for the acknowledged throughput, or for the third
+observation if it stays unknown. WebRTC's `LossBasedBweV2` reports no estimate
+before its third observation. If feedback stops before either, the estimate
+stays where it is, as whenever feedback stops before the first observation.
 
 The controller integrates with ALR detection and link capacity tracking.
 When in ALR, it uses proven link capacity from successful ALR probes as an
