@@ -1189,7 +1189,7 @@ mod test {
                     )
                 })
                 .collect();
-            bwe.update(records.iter(), now);
+            bwe.update(records.iter(), false, now);
         }
 
         let acked = bwe.acked_bitrate_estimator.current_estimate().unwrap();

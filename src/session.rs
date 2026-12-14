@@ -951,10 +951,10 @@ impl Session {
 
             if let RtcpFb::Twcc(twcc) = fb {
                 trace!("Handle TWCC: {:?}", twcc);
-                let maybe_records = self.twcc_tx_register.apply_report(twcc, now);
+                let report = self.twcc_tx_register.apply_report(twcc, now);
 
-                if let (Some(maybe_records), Some(bwe)) = (maybe_records, &mut self.bwe) {
-                    bwe.update(maybe_records, now);
+                if let (Some((is_new_outage, records)), Some(bwe)) = (report, &mut self.bwe) {
+                    bwe.update(records, is_new_outage, now);
                 }
                 need_configure_pacer = true;
 
@@ -1420,6 +1420,7 @@ impl Session {
     pub fn reset_bwe(&mut self, init_bitrate: Bitrate) {
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.reset(init_bitrate);
+            self.twcc_tx_register.forget_outages();
             self.configure_pacer();
         }
     }
@@ -1642,6 +1643,33 @@ mod tests {
         let margin = |config: &RtcConfig| Session::new(config).bwe.map(|bwe| bwe.delay_margin());
         assert_eq!(margin(&config), Some(false));
         assert_eq!(margin(&config.set_bwe_delay_margin(true)), Some(true));
+    }
+
+    /// Packets 1 to 28 of 30 are lost, over more than a second. The report of them comes after the
+    /// estimate was reset, or without a reset.
+    #[test]
+    fn an_outage_from_before_a_reset_of_the_estimate_is_none() {
+        for reset in [false, true] {
+            let now = Instant::now();
+            let config = RtcConfig::default().enable_bwe(Some(Bitrate::kbps(300)));
+            let mut session = Session::new(&config);
+            let mut browser = TwccRecvRegister::new(100);
+            for i in 0..30 {
+                let sent = now + Duration::from_millis(40 * i);
+                let id = TwccPacketId::new(i);
+                session.twcc_tx_register.register_seq(id, sent, 1200);
+                if i == 0 || i == 29 {
+                    browser.update_seq(i.into(), sent);
+                }
+            }
+            if reset {
+                session.reset_bwe(Bitrate::kbps(300));
+            }
+            let twcc = browser.build_report(1200).unwrap();
+            let now = now + Duration::from_secs(2);
+            let (is_new_outage, _) = session.twcc_tx_register.apply_report(twcc, now).unwrap();
+            assert_eq!(is_new_outage, !reset);
+        }
     }
 
     #[test]

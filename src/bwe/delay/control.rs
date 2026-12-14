@@ -287,6 +287,9 @@ mod test {
         assert_eq!(estimate, Some(Bitrate::mbps(2)));
         assert_eq!(c.last_estimate(), estimate);
 
+        let estimate = c.lower_estimate_to(Bitrate::kbps(28), now);
+        assert_eq!(estimate, Some(Bitrate::kbps(40)));
+
         // It can start under the least that it can be lowered to.
         let mut c = DelayController::new(Bitrate::kbps(35));
         let estimate = c.lower_estimate_to(Bitrate::kbps(28), now);

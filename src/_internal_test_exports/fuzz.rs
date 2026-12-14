@@ -278,8 +278,8 @@ pub fn twcc(data: &[u8]) -> Option<()> {
                 };
                 // Iterate on its own too: apply_report bails early without send records.
                 let _ = twcc.clone().into_iter(start, next_seq.into()).count();
-                if let Some(records) = send.apply_report(twcc, now) {
-                    bwe.update(records, now);
+                if let Some((is_new_outage, records)) = send.apply_report(twcc, now) {
+                    bwe.update(records, is_new_outage, now);
                 }
                 let _ = bwe.poll_estimate(rng.bool()?);
             }

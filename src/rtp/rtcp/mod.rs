@@ -37,6 +37,8 @@ mod fir;
 pub use fir::{Fir, FirEntry};
 
 mod twcc;
+#[cfg(test)]
+pub use twcc::{Delta, PacketChunk, PacketStatus};
 pub use twcc::{Twcc, TwccPacketId, TwccRecvRegister, TwccSendRecord, TwccSendRegister};
 
 mod rtcpfb;

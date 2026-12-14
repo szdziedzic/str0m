@@ -9,6 +9,15 @@ use super::{RtcpType, Ssrc, TransportType};
 
 use crate::rtp_::{TwccClusterId, TwccSeq};
 
+/// Packets lost in a row are an outage of the path, and not a sign of too high a rate, when the
+/// first and the last were sent at least this far apart. In a model of a 6 Mbps video sender the
+/// longest such run without an outage was 29 ms where a queue overflowed and 166 ms with loss in
+/// bursts, jitter and a rate cap. In an outage of 500 ms it was 483 ms.
+const MIN_OUTAGE: Duration = Duration::from_millis(300);
+/// An outage loses at least this many packets in a row. A sender of few packets can lose two that
+/// are [`MIN_OUTAGE`] apart by chance.
+const MIN_OUTAGE_PACKETS: usize = 10;
+
 /// Transport Wide Congestion Control.
 ///
 /// Sent in response to every RTP packet, but does ranges of packets to respond to.
@@ -1063,6 +1072,9 @@ pub struct TwccSendRegister {
 
     /// Last registered Twcc number.
     last_registered: TwccSeq,
+
+    /// Packets before this one are in no outage.
+    outages_from: TwccSeq,
 }
 
 impl<'a> IntoIterator for &'a TwccSendRegister {
@@ -1126,6 +1138,9 @@ pub struct TwccSendRecord {
     size: u16,
 
     recv_report: Option<TwccRecvReport>,
+
+    /// The packet was reported lost in an outage. It can have arrived since.
+    in_outage: bool,
 }
 
 impl TwccSendRecord {
@@ -1158,9 +1173,15 @@ impl TwccSendRecord {
         self.recv_report.as_ref().and_then(|r| r.remote_recv_time)
     }
 
-    /// An earlier report had already told of the packet, as lost.
-    pub fn lost_before(&self) -> bool {
-        self.recv_report.is_some_and(|r| r.lost_before)
+    /// The packet is reported lost, and was sent during an outage of the path.
+    pub fn is_lost_in_outage(&self) -> bool {
+        self.in_outage && self.is_lost()
+    }
+
+    /// Whether the packet is reported lost. One that no report covered is not.
+    fn is_lost(&self) -> bool {
+        self.recv_report
+            .is_some_and(|r| r.remote_recv_time.is_none())
     }
 
     /// The rtt time between sending the packet and receiving the twcc report response.
@@ -1190,16 +1211,10 @@ impl TwccSendRecord {
             recv_report: Some(TwccRecvReport {
                 local_recv_time,
                 remote_recv_time,
-                lost_before: false,
                 apply_report_counter: 0,
             }),
+            in_outage: false,
         }
-    }
-
-    /// Test-only: an earlier report had told of the packet, as lost.
-    pub(crate) fn test_lost_before(mut self) -> Self {
-        self.recv_report.as_mut().unwrap().lost_before = true;
-        self
     }
 }
 
@@ -1210,9 +1225,6 @@ pub struct TwccRecvReport {
 
     /// The remote time the other side received the seq.
     remote_recv_time: Option<Instant>,
-
-    /// An earlier report had already told of the packet, as lost.
-    lost_before: bool,
 
     /// The invocation count of apply_report(). Used for filtering.
     apply_report_counter: u64,
@@ -1226,6 +1238,7 @@ impl TwccSendRegister {
             time_zero: None,
             apply_report_counter: 0,
             last_registered: 0.into(),
+            outages_from: 0.into(),
         }
     }
 
@@ -1239,21 +1252,67 @@ impl TwccSendRegister {
             size: size as u16,
             // The recv report, derived from TWCC feedback later.
             recv_report: None,
+            in_outage: false,
         });
         while self.queue.len() > self.keep {
             self.queue.pop_front();
         }
     }
 
+    /// Find the outages of the path, and mark the packets lost in them. Returns whether one of
+    /// them was not known before.
+    ///
+    /// An outage lies between two packets that were received. Everything reported lost in between
+    /// belongs to it if [`MIN_OUTAGE_PACKETS`] of these packets are in a row and span
+    /// [`MIN_OUTAGE`], whichever reports told of them. A packet that no report covered may have
+    /// arrived, so it ends a row.
+    fn mark_outages(&mut self) -> bool {
+        let mut is_new = false;
+        let mut after_received = self.queue.partition_point(|r| r.seq() < self.outages_from);
+        let mut row = after_received;
+        let mut is_outage = false;
+        for i in after_received..self.queue.len() {
+            let record = &self.queue[i];
+            if record.is_lost() {
+                let span = record.local_send_time - self.queue[row].local_send_time;
+                let is_long = i - row + 1 >= MIN_OUTAGE_PACKETS && span >= MIN_OUTAGE;
+                is_outage |= is_long || record.in_outage;
+                continue;
+            }
+            row = i + 1;
+            if record.remote_recv_time().is_none() {
+                continue;
+            }
+            if is_outage {
+                let mut is_known = false;
+                let between = self.queue.range_mut(after_received..i);
+                for lost in between.filter(|r| r.is_lost()) {
+                    is_known |= lost.in_outage;
+                    lost.in_outage = true;
+                }
+                is_new |= !is_known;
+            }
+            after_received = i + 1;
+            is_outage = false;
+        }
+        is_new
+    }
+
+    /// Packets sent up to now are in no outage that is found later.
+    pub fn forget_outages(&mut self) {
+        self.outages_from = (*self.last_registered + 1).into();
+    }
+
     /// Apply a TWCC RTCP report.
     ///
-    /// Returns iterator over [`TwccSendRecord`]s included in the given [`Twcc`]
-    /// except for ones that was already acked and returned before.
+    /// Returns whether the report is the first to show an outage of the path, and an iterator over
+    /// [`TwccSendRecord`]s included in the given [`Twcc`] except for ones that was already acked
+    /// and returned before.
     pub fn apply_report(
         &mut self,
         twcc: Twcc,
         now: Instant,
-    ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
+    ) -> Option<(bool, impl Iterator<Item = &TwccSendRecord>)> {
         if self.time_zero.is_none() {
             self.time_zero = Some(now);
         }
@@ -1300,14 +1359,11 @@ impl TwccSendRegister {
                 apply_report_counter
             };
 
-            let lost_before = r.recv_report.is_some_and(|r| r.remote_recv_time.is_none());
-
             // Carry over remote recv time if this packet was acked before.
             let remote_recv_time = r.remote_recv_time().or(remote_recv_time);
             let recv_report = TwccRecvReport {
                 local_recv_time: now,
                 remote_recv_time,
-                lost_before,
                 apply_report_counter,
             };
             r.recv_report = Some(recv_report);
@@ -1349,8 +1405,10 @@ impl TwccSendRegister {
         }
 
         let range = first_seq_no..=last_seq_no;
+        let is_new_outage = self.mark_outages();
 
-        Some(
+        Some((
+            is_new_outage,
             TwccSendRecordsIter {
                 range: range.clone(),
                 index: first_index,
@@ -1365,7 +1423,7 @@ impl TwccSendRegister {
                     .map(|r| r.apply_report_counter == apply_report_counter)
                     .unwrap_or_default()
             }),
-        )
+        ))
     }
 
     /// Calculate the egress loss for given time window.
@@ -2285,7 +2343,7 @@ mod test {
             },
             now,
         );
-        let iter = iter.unwrap();
+        let (_, iter) = iter.unwrap();
 
         for record in iter {
             assert!(
@@ -2452,7 +2510,7 @@ mod test {
             now = now + Duration::from_micros(15);
         }
 
-        let iter = reg
+        let (_, iter) = reg
             .apply_report(
                 Twcc {
                     sender_ssrc: Ssrc::new(),
@@ -2510,7 +2568,7 @@ mod test {
             now = now + Duration::from_micros(15);
         }
 
-        let iter = reg
+        let (_, iter) = reg
             .apply_report(received(990, 8), now)
             .expect("apply_report to return Some(_)");
 
@@ -2637,6 +2695,7 @@ mod test {
                     now + Duration::from_millis(8),
                 )
                 .unwrap()
+                .1
                 .filter_map(|sr| sr.remote_recv_time().map(|_| sr.seq().as_u16()))
                 .collect::<Vec<_>>();
 
@@ -2659,6 +2718,7 @@ mod test {
                     now + Duration::from_millis(14),
                 )
                 .unwrap()
+                .1
                 .filter_map(|sr| sr.remote_recv_time().map(|_| sr.seq().as_u16()))
                 .collect::<Vec<_>>();
 
@@ -2748,5 +2808,46 @@ mod test {
                 description
             );
         }
+    }
+
+    /// Whether a report of packets 0 to n shows an outage, and how many losses are in one. Each
+    /// letter is a packet: received, lost, or not in the report. They are sent over `span_ms`.
+    fn outages(packets: &str, span_ms: u64) -> (bool, usize) {
+        let mut reg = TwccSendRegister::new(1000);
+        let start = Instant::now();
+        let last = packets.len() as u64 - 1;
+        for i in 0..=last {
+            let sent = start + Duration::from_micros(span_ms * 1000 * i / last);
+            reg.register_seq(TwccPacketId::new(i), sent, 1200);
+        }
+        for (record, packet) in reg.queue.iter_mut().zip(packets.chars()) {
+            record.recv_report = (packet != '-').then_some(TwccRecvReport {
+                local_recv_time: start,
+                remote_recv_time: (packet == 'r').then_some(start),
+                apply_report_counter: 1,
+            });
+        }
+        let is_new = reg.mark_outages();
+        assert!(!reg.mark_outages());
+        let in_outage = reg.queue.iter().filter(|r| r.is_lost_in_outage());
+        (is_new, in_outage.count())
+    }
+
+    #[test]
+    fn an_outage_is_ten_lost_packets_in_a_row_over_300_ms() {
+        let none = (false, 0);
+
+        // The ten lost packets span 9 of the 11 intervals.
+        assert_eq!(outages("rllllllllllr", 367), (true, 10));
+        assert_eq!(outages("rllllllllllr", 366), none);
+        assert_eq!(outages("rlllllllllr", 1000), none);
+        // Nothing was received after them.
+        assert_eq!(outages("rllllllllll", 1000), none);
+        // One was received in the middle, or is in no report.
+        assert_eq!(outages("rlllllrlllllr", 1000), none);
+        assert_eq!(outages("rlllll-lllllr", 1000), none);
+        // Those beyond one in no report belong to the outage, and those beyond a received one do
+        // not.
+        assert_eq!(outages("rlrll-llllllllll-lrlr", 1000), (true, 13));
     }
 }
