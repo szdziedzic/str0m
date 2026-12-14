@@ -151,6 +151,16 @@ impl DelayController {
         );
     }
 
+    /// Lower the estimate to `bitrate` if it is above that, and return the estimate.
+    pub fn lower_estimate_to(&mut self, bitrate: Bitrate, now: Instant) -> Option<Bitrate> {
+        if self.last_estimate.is_some_and(|e| e > bitrate) {
+            // As for a probe's result, the rate control's state stays as it is.
+            self.rate_control.set_probe_result(bitrate, now);
+            self.last_estimate = Some(self.rate_control.estimated_bitrate());
+        }
+        self.last_estimate
+    }
+
     /// Get the latest estimate.
     pub fn last_estimate(&self) -> Option<Bitrate> {
         self.last_estimate
@@ -262,6 +272,17 @@ mod test {
     use crate::rtp_::TwccPacketId;
 
     const SIZE: usize = 1200;
+
+    #[test]
+    fn lower_estimate_to_never_raises_it() {
+        let now = Instant::now();
+        let mut c = DelayController::new(Bitrate::mbps(6));
+        let estimate = c.lower_estimate_to(Bitrate::mbps(8), now);
+        assert_eq!(estimate, Some(Bitrate::mbps(6)));
+        let estimate = c.lower_estimate_to(Bitrate::mbps(2), now);
+        assert_eq!(estimate, Some(Bitrate::mbps(2)));
+        assert_eq!(c.last_estimate(), estimate);
+    }
 
     /// Give `c` one report of `n` packets sent at 6 Mbps and received at 1.5 Mbps, and return
     /// the time it came. The delay rises throughout: 200 packets are enough for the trendline to

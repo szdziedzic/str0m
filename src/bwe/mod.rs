@@ -55,6 +55,18 @@ const INITIAL_BITRATE_WINDOW: Duration = Duration::from_millis(500);
 const BITRATE_WINDOW: Duration = Duration::from_millis(150);
 const STARTUP_PHASE: Duration = Duration::from_secs(2);
 
+/// Packets lost in a row are an outage of the path, and not a sign of too high a rate, when the
+/// first and the last were sent at least this far apart. In a model of a 6 Mbps video sender the
+/// longest such run without an outage was 29 ms where a queue overflowed and 166 ms with loss in
+/// bursts, jitter and a rate cap. In an outage of 500 ms it was 483 ms.
+const MIN_OUTAGE: Duration = Duration::from_millis(300);
+/// An outage loses at least this many packets. A sender of few packets can lose two that are
+/// [`MIN_OUTAGE`] apart by chance.
+const MIN_OUTAGE_PACKETS: usize = 10;
+/// The estimate after an outage, as a share of the acknowledged bitrate from before it. The path
+/// may have come back with less capacity. A probe finds out if it has more.
+const ESTIMATE_AFTER_OUTAGE: f64 = 0.7;
+
 pub struct Bwe {
     bwe: SendSideBandwidthEstimator,
     desired_bitrate: Bitrate,
@@ -157,6 +169,8 @@ struct SendSideBandwidthEstimator {
     link_capacity_estimator: LinkCapacityEstimator,
     /// The estimate and its cause, as last given to the probe control.
     last_updated_estimate: Option<(Bitrate, BandwidthLimitedCause)>,
+    /// The last packet sent of those acknowledged.
+    last_acked: Option<TwccSeq>,
 }
 
 impl SendSideBandwidthEstimator {
@@ -180,6 +194,7 @@ impl SendSideBandwidthEstimator {
             alr_detector,
             link_capacity_estimator: LinkCapacityEstimator::new(),
             last_updated_estimate: None,
+            last_acked: None,
         }
     }
 
@@ -258,9 +273,23 @@ impl SendSideBandwidthEstimator {
             now,
         );
 
-        let Some(delay_estimate) = maybe_estimate else {
+        let Some(mut delay_estimate) = maybe_estimate else {
             return;
         };
+
+        // The loss of an outage says nothing about the rate the path carries, so the loss
+        // controller does not see it.
+        let arrived = send_records
+            .iter()
+            .filter(|r| r.remote_recv_time().is_some());
+        self.last_acked = self.last_acked.max(arrived.map(|r| r.seq()).max());
+        let (counted, outage) = without_outages(&send_records, self.last_acked);
+        if let Some(acked_bitrate) = acked_bitrate.filter(|_| outage) {
+            delay_estimate = self
+                .delay_controller
+                .lower_estimate_to(acked_bitrate * ESTIMATE_AFTER_OUTAGE, now)
+                .unwrap_or(delay_estimate);
+        }
 
         let loss = if count == 0 {
             0.0
@@ -286,7 +315,7 @@ impl SendSideBandwidthEstimator {
 
         // This corresponds to UpdateLossBasedEstimator + UpdateEstimate
         self.loss_controller
-            .update_bandwidth_estimate(&send_records, delay_estimate);
+            .update_bandwidth_estimate(&counted, delay_estimate);
 
         // Feed the (possibly combined) estimate into subcomponents wanting it.
         self.propagate_estimate();
@@ -436,6 +465,45 @@ impl SendSideBandwidthEstimator {
     }
 }
 
+/// The records of a report that the loss controller is told of, and whether the report shows an
+/// outage that no earlier one did.
+///
+/// Reports can overlap. A loss that an earlier report told of is left out: it was counted then, or
+/// it was part of an outage. An outage is over when a packet sent after it has arrived, up to
+/// `last_acked`. `records` is in send order. It lacks the packets that an earlier report
+/// acknowledged, and such a gap ends a run of losses too.
+fn without_outages<'t>(
+    records: &[&'t TwccSendRecord],
+    last_acked: Option<TwccSeq>,
+) -> (Vec<&'t TwccSendRecord>, bool) {
+    let mut kept = Vec::with_capacity(records.len());
+    let mut outage = false;
+
+    let follows = |a: &&TwccSendRecord, b: &&TwccSendRecord| {
+        a.remote_recv_time().is_none() && b.remote_recv_time().is_none() && *a.seq() + 1 == *b.seq()
+    };
+    // Each run of losses is a chunk, and so is each arrival.
+    for run in records.chunk_by(follows) {
+        let new = run.iter().filter(|r| !r.lost_before());
+        if is_outage(run) && last_acked > run.last().map(|r| r.seq()) {
+            outage |= new.count() > 0;
+        } else {
+            kept.extend(new);
+        }
+    }
+
+    (kept, outage)
+}
+
+/// Whether `run`, packets lost in a row or one that arrived, is long enough for an outage.
+fn is_outage(run: &[&TwccSendRecord]) -> bool {
+    let (first, last) = (run[0], run[run.len() - 1]);
+    let span = last
+        .local_send_time()
+        .saturating_duration_since(first.local_send_time());
+    run.len() >= MIN_OUTAGE_PACKETS && span >= MIN_OUTAGE
+}
+
 /// A RTP packet that has been sent and acknowledged by the receiver in a TWCC report.
 #[derive(Debug, Copy, Clone)]
 pub struct AckedPacket {
@@ -518,7 +586,7 @@ impl fmt::Display for BandwidthUsage {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::rtp_::TwccPacketId;
+    use crate::rtp_::{TwccPacketId, TwccRecvRegister, TwccSendRegister};
 
     #[test]
     fn alr_probing_waits_for_nonempty_transport_feedback() {
@@ -796,6 +864,305 @@ mod test {
                 return;
             }
             t += tick;
+        }
+    }
+
+    /// The sequence numbers kept of a report of packets sent at the given times and received or
+    /// not, and whether it shows an outage. `None` is a packet acknowledged before.
+    fn kept(packets: &[Option<(u64, bool)>]) -> (Vec<u64>, bool) {
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+        let records: Vec<_> = (0u64..)
+            .zip(packets)
+            .filter_map(|(id, packet)| {
+                let (sent, received) = (*packet)?;
+                let arrival = received.then_some(ms(sent + 55));
+                let id = TwccPacketId::new(id);
+                Some(TwccSendRecord::test_new(
+                    id,
+                    ms(sent),
+                    1200,
+                    ms(10_000),
+                    arrival,
+                ))
+            })
+            .collect();
+        let arrived = records.iter().filter(|r| r.remote_recv_time().is_some());
+        let last_acked = arrived.map(|r| r.seq()).max();
+        let (kept, outage) = without_outages(&records.iter().collect::<Vec<_>>(), last_acked);
+        (kept.iter().map(|r| *r.seq()).collect(), outage)
+    }
+
+    /// `n` packets lost in a row, the first at 100 ms and the last `span_ms` later.
+    fn lost(n: u64, span_ms: u64) -> Vec<Option<(u64, bool)>> {
+        (0..n)
+            .map(|i| Some((100 + span_ms * i / (n - 1), false)))
+            .collect()
+    }
+
+    #[test]
+    fn an_outage_is_ten_packets_over_300_ms() {
+        let report = |lost| [vec![Some((0, true))], lost, vec![Some((900, true))]].concat();
+
+        assert_eq!(kept(&report(lost(10, 300))), (vec![0, 11], true));
+        assert_eq!(kept(&report(lost(9, 300))), ((0..=10).collect(), false));
+        assert_eq!(kept(&report(lost(10, 299))), ((0..=11).collect(), false));
+    }
+
+    #[test]
+    fn a_packet_that_arrived_ends_a_run_of_losses() {
+        let end = vec![Some((900, true))];
+        for arrived in [Some((261, true)), None] {
+            let mut report = [lost(18, 340), end.clone()].concat();
+            assert_eq!(kept(&report), (vec![18], true));
+            report[9] = arrived;
+            let all = (0..=18).filter(|&i| i != 9 || arrived.is_some());
+            assert_eq!(kept(&report), (all.collect(), false));
+        }
+        // An outage that ended in a packet acknowledged before.
+        let report = [lost(18, 340), vec![None], end].concat();
+        assert_eq!(kept(&report), (vec![19], true));
+    }
+
+    #[test]
+    fn losses_outside_an_outage_count() {
+        let before = vec![Some((0, false)), Some((10, true))];
+        let after = [(900, true), (910, false), (920, true)].map(Some).to_vec();
+        let (seqs, outage) = kept(&[before, lost(20, 400), after].concat());
+        assert_eq!((seqs, outage), (vec![0, 1, 22, 23, 24], true));
+
+        // Nothing has shown yet that these are over.
+        let report = [vec![Some((0, true))], lost(20, 400)].concat();
+        assert_eq!(kept(&report), ((0..=20).collect(), false));
+    }
+
+    /// A path that carries all that is sent loses everything for 700 ms, six times, with 2.3 s in
+    /// between. The estimate falls to a share of what was delivered before, and loss never limits
+    /// it.
+    #[test]
+    fn outages_lower_the_estimate_and_set_no_limit() {
+        let one_way = Duration::from_millis(55);
+        let first = Duration::from_secs(5);
+        let down = |t: Duration| {
+            t >= first
+                && t < first + Duration::from_secs(18)
+                && (t - first).as_millis() % 3000 < 700
+        };
+        let path = |t: Duration| (!down(t)).then_some(t + one_way);
+
+        let mut before = Bitrate::ZERO;
+        let mut falls = 0;
+        simulate_6_mbps(Duration::from_secs(24), path, |t, bwe| {
+            let state = bwe.loss_controller.loss_based_result().state;
+            assert_eq!(state, LossControllerState::DelayBased, "at {t:?}");
+
+            let estimate = bwe.last_estimate().unwrap();
+            if estimate < before {
+                falls += 1;
+                let acked = bwe.acked_bitrate_estimator.current_estimate().unwrap();
+                let share = estimate.as_f64() / acked.as_f64();
+                // A timeout at the same moment can already have raised it by a step.
+                let over = share / ESTIMATE_AFTER_OUTAGE - 1.0;
+                assert!(
+                    (-1e-6..0.001).contains(&over),
+                    "{estimate}, {acked} at {t:?}"
+                );
+                assert!(acked > Bitrate::kbps(5_500), "{acked} at {t:?}");
+            }
+            before = estimate;
+            false
+        });
+        assert_eq!(falls, 6);
+    }
+
+    /// After an outage the path drops one packet in three. That loss limits the estimate.
+    #[test]
+    fn loss_after_an_outage_still_limits_the_estimate() {
+        let one_way = Duration::from_millis(55);
+        let outage = Duration::from_millis(5_000)..Duration::from_millis(5_700);
+        let path = |t: Duration| {
+            let lost = outage.contains(&t) || t >= outage.end && t.as_micros() / 1600 % 3 == 0;
+            (!lost).then_some(t + one_way)
+        };
+
+        let mut limited = false;
+        simulate_6_mbps(Duration::from_secs(8), path, |_, bwe| {
+            let state = bwe.loss_controller.loss_based_result().state;
+            limited = state == LossControllerState::Decreasing;
+            limited
+        });
+        assert!(limited);
+    }
+
+    /// Send `packets` of them, one every 1.5 ms, through the registers of both sides. The remote
+    /// reports every 60 ms. `arrival` gives when a packet arrives, or `None` if the path drops it,
+    /// and `back` how long a report takes, from the time it was sent. `observe` sees the estimator
+    /// after each report. The packets in `probe` are a probe: they are twice as large, so sent at
+    /// 12.8 Mbps instead of 6.4.
+    fn simulate_registers(
+        packets: u64,
+        probe: std::ops::Range<u64>,
+        arrival: impl Fn(u64) -> Option<Duration>,
+        back: impl Fn(Duration) -> Duration,
+        mut observe: impl FnMut(Duration, &SendSideBandwidthEstimator),
+    ) {
+        let start = Instant::now();
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(12));
+        let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(12), ProbeKind::Initial);
+        bwe.probe_estimator.probe_start(config, start);
+        let mut tx = TwccSendRegister::new(1000);
+        let mut rx = TwccRecvRegister::new(1000);
+        let mut arrivals: Vec<_> = (0..packets)
+            .filter_map(|i| Some((arrival(i)?, i)))
+            .collect();
+        arrivals.sort();
+        let mut arrivals = arrivals.into_iter().peekable();
+        let mut in_flight = vec![];
+
+        for tick in 0..packets * 3 {
+            let t = Duration::from_micros(tick * 500);
+            if tick % 3 == 0 {
+                let i = tick / 3;
+                let (id, size) = if probe.contains(&i) {
+                    (TwccPacketId::with_cluster(i, config.cluster()), 2400)
+                } else {
+                    (TwccPacketId::new(i), 1200)
+                };
+                tx.register_seq(id, start + t, size);
+            }
+            while let Some((at, i)) = arrivals.next_if(|a| a.0 <= t) {
+                rx.update_seq(i.into(), start + at);
+            }
+            if tick % 120 == 0 {
+                in_flight.extend(rx.build_report(1200).map(|report| (t + back(t), report)));
+            }
+            while let Some(i) = in_flight.iter().position(|r| r.0 <= t) {
+                let (_, report) = in_flight.remove(i);
+                bwe.update(tx.apply_report(report, start + t).unwrap(), start + t);
+                observe(t, &bwe);
+            }
+        }
+    }
+
+    /// One packet in 22 is lost, and a packet from before the losses arrives 390 ms late. The
+    /// report that tells of it goes over the losses again, and over the arrivals between them.
+    #[test]
+    fn losses_far_apart_are_no_outage_when_reports_overlap() {
+        let ms = Duration::from_millis;
+        let arrival = |i: u64| {
+            let sent = Duration::from_micros(i * 1500);
+            match i {
+                2001 => Some(sent + ms(55 + 390)),
+                2005..=2225 if (i - 2005) % 22 == 0 => None,
+                _ => Some(sent + ms(55)),
+            }
+        };
+
+        let mut before = None;
+        simulate_registers(
+            2600,
+            0..0,
+            arrival,
+            |_| ms(55),
+            |t, bwe| {
+                let estimate = bwe.last_estimate().unwrap();
+                let before = *before.get_or_insert(estimate);
+                assert!(estimate >= before, "{estimate} after {before} at {t:?}");
+            },
+        );
+    }
+
+    /// Packets 2000 to 2439 are lost in an outage of 660 ms, but for the one in the middle, which
+    /// arrives long after it. The report that tells of it covers only the second half of the outage
+    /// again. The loss controller is told of no loss, and the estimate does not fall a second time.
+    #[test]
+    fn a_report_of_part_of_an_outage_does_not_count_it() {
+        let ms = Duration::from_millis;
+        let arrival = |i: u64| {
+            let sent = Duration::from_micros(i * 1500);
+            match i {
+                2220 => Some(ms(4200)),
+                2000..=2439 => None,
+                _ => Some(sent + ms(55)),
+            }
+        };
+
+        let (mut before, mut falls, mut told) = (Bitrate::ZERO, 0, 0);
+        simulate_registers(
+            3600,
+            0..0,
+            arrival,
+            |_| ms(55),
+            |_, bwe| {
+                let estimate = bwe.last_estimate().unwrap();
+                falls += (estimate < before) as u32;
+                before = estimate;
+                told = told.max(bwe.loss_controller.packets_told().1);
+            },
+        );
+        assert_eq!((falls, told), (1, 0));
+    }
+
+    /// Packets 2000 to 2219 are lost in an outage of 330 ms, and the estimate falls. A probe raises
+    /// it again, and then a packet from before the outage arrives. The report that tells of it goes
+    /// over the outage again, and the estimate does not fall a second time.
+    #[test]
+    fn an_outage_told_of_again_does_not_lower_the_estimate() {
+        let ms = Duration::from_millis;
+        let arrival = |i: u64| {
+            let sent = Duration::from_micros(i * 1500);
+            match i {
+                1998 => Some(ms(4200)),
+                1999 => Some(ms(3390)),
+                2000..=2219 => None,
+                _ => Some(sent + ms(55)),
+            }
+        };
+
+        let mut before = Bitrate::ZERO;
+        let mut falls = vec![];
+        simulate_registers(
+            3200,
+            2400..2420,
+            arrival,
+            |_| ms(55),
+            |t, bwe| {
+                let estimate = bwe.last_estimate().unwrap();
+                if estimate < before {
+                    falls.push((t, before, estimate));
+                }
+                before = estimate;
+            },
+        );
+        assert_eq!(falls.len(), 1, "{falls:?}");
+        assert!(falls[0].0 < ms(3600), "{falls:?}");
+        assert!(before > Bitrate::mbps(12), "{before}");
+    }
+
+    /// The last packet lost in an outage of 660 ms was only late. The report that tells of its
+    /// arrival overtakes the one that tells of the outage, which then ends in packets that were
+    /// acknowledged before. A report by [`TwccRecvRegister`] begins at a packet that arrived, so
+    /// the outage is in one only because a packet sent before it arrives after it.
+    #[test]
+    fn an_outage_sets_no_limit_when_reports_are_reordered() {
+        let ms = Duration::from_millis;
+        let arrival = |i: u64| {
+            let sent = Duration::from_micros(i * 1500);
+            match i {
+                1999 => Some(ms(3716)),
+                2000..=2438 => None,
+                2439 => Some(sent + ms(55 + 10)),
+                _ => Some(sent + ms(55)),
+            }
+        };
+
+        for overtaken in [false, true] {
+            let back = |t| ms(if overtaken && t == ms(3720) { 125 } else { 55 });
+            simulate_registers(3600, 0..0, arrival, back, |t, bwe| {
+                let state = bwe.loss_controller.loss_based_result().state;
+                assert_eq!(state, LossControllerState::DelayBased, "at {t:?}");
+                assert_eq!(bwe.loss_controller.packets_told().1, 0, "at {t:?}");
+            });
         }
     }
 

@@ -1158,6 +1158,11 @@ impl TwccSendRecord {
         self.recv_report.as_ref().and_then(|r| r.remote_recv_time)
     }
 
+    /// An earlier report had already told of the packet, as lost.
+    pub fn lost_before(&self) -> bool {
+        self.recv_report.is_some_and(|r| r.lost_before)
+    }
+
     /// The rtt time between sending the packet and receiving the twcc report response.
     pub fn rtt(&self) -> Option<Duration> {
         let recv_report = self.recv_report.as_ref()?;
@@ -1185,6 +1190,7 @@ impl TwccSendRecord {
             recv_report: Some(TwccRecvReport {
                 local_recv_time,
                 remote_recv_time,
+                lost_before: false,
                 apply_report_counter: 0,
             }),
         }
@@ -1198,6 +1204,9 @@ pub struct TwccRecvReport {
 
     /// The remote time the other side received the seq.
     remote_recv_time: Option<Instant>,
+
+    /// An earlier report had already told of the packet, as lost.
+    lost_before: bool,
 
     /// The invocation count of apply_report(). Used for filtering.
     apply_report_counter: u64,
@@ -1285,11 +1294,14 @@ impl TwccSendRegister {
                 apply_report_counter
             };
 
+            let lost_before = r.recv_report.is_some_and(|r| r.remote_recv_time.is_none());
+
             // Carry over remote recv time if this packet was acked before.
             let remote_recv_time = r.remote_recv_time().or(remote_recv_time);
             let recv_report = TwccRecvReport {
                 local_recv_time: now,
                 remote_recv_time,
+                lost_before,
                 apply_report_counter,
             };
             r.recv_report = Some(recv_report);

@@ -1122,6 +1122,20 @@ impl PacketResult for &TwccSendRecord {
 }
 
 #[cfg(test)]
+impl LossController {
+    /// How many received and lost packets the controller was told of, up to the length of its
+    /// window.
+    pub(super) fn packets_told(&self) -> (u64, u64) {
+        let partial = &self.partial_observation;
+        let observed = self.observations.iter();
+        let all: u64 = observed.clone().map(|o| o.num_packets).sum();
+        let lost: u64 = observed.map(|o| o.num_lost_packets).sum();
+        let lost = lost + partial.num_lost_packets;
+        (all + partial.num_packets - lost, lost)
+    }
+}
+
+#[cfg(test)]
 mod test {
     use std::time::Instant;
 
