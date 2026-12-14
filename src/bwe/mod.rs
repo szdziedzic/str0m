@@ -84,6 +84,17 @@ impl Bwe {
         self.bwe.delay_controller.delay_margin()
     }
 
+    /// See [`RtcConfig::set_bwe_first_probe`][crate::RtcConfig::set_bwe_first_probe].
+    pub fn set_first_probe(&mut self, length: Option<Duration>) {
+        self.bwe.probe_control.set_first_probe(length);
+    }
+
+    /// The setting of [`Self::set_first_probe`], read back from the probe control.
+    #[cfg(test)]
+    pub fn first_probe(&self) -> Option<Duration> {
+        self.bwe.probe_control.first_probe()
+    }
+
     pub fn handle_timeout(&mut self, now: Instant, do_probe: bool) -> Option<ProbeClusterConfig> {
         let result = self.bwe.handle_timeout(self.desired_bitrate, do_probe, now);
         if let Some(estimate) = self.bwe.last_estimate() {
@@ -281,6 +292,12 @@ impl SendSideBandwidthEstimator {
         }
 
         if let Some(acked_bitrate) = acked_bitrate {
+            // What was lost before the first delivered rate was sent at a rate that nothing had
+            // measured. In the average it would hold the estimate at the delivered rate for
+            // seconds, and a sender that follows the estimate then delivers less each time.
+            if !self.loss_controller.has_acknowledged_bitrate() {
+                self.loss_controller.reset_observations();
+            }
             self.loss_controller.set_acknowledged_bitrate(acked_bitrate);
         }
 
@@ -431,8 +448,10 @@ impl SendSideBandwidthEstimator {
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
         let delay_margin = self.delay_controller.delay_margin();
+        let first_probe = self.probe_control.first_probe();
         *self = Self::new(init_bitrate);
         self.delay_controller.set_delay_margin(delay_margin);
+        self.probe_control.set_first_probe(first_probe);
     }
 }
 
@@ -903,6 +922,62 @@ mod test {
             bwe.set_delay_margin(enabled);
             bwe.reset(Bitrate::kbps(200));
             assert_eq!(bwe.delay_margin(), enabled);
+        }
+    }
+
+    #[test]
+    fn loss_from_before_the_first_delivered_rate_does_not_hold_the_estimate() {
+        const EVERY: Duration = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(20));
+        let mut sequence = 0u64;
+        // Sends this many packets evenly over 100 ms, of which one in `one_in` arrives, and
+        // gives the feedback for them.
+        let mut feedback = |bwe: &mut SendSideBandwidthEstimator, at: u32, count, one_in| {
+            let begin = start + EVERY * at;
+            let now = begin + EVERY + Duration::from_millis(20);
+            let records: Vec<_> = (0..count)
+                .map(|i| {
+                    let sent = begin + EVERY * i / count;
+                    let got = (i % one_in == 0).then_some(sent + Duration::from_millis(10));
+                    sequence += 1;
+                    TwccSendRecord::test_new(TwccPacketId::new(sequence), sent, 1200, now, got)
+                })
+                .collect();
+            bwe.update(records.iter(), now);
+        };
+
+        // Four of five packets are lost, until just before 500 ms give a delivered rate.
+        for at in 0..5 {
+            feedback(&mut bwe, at, 80, 5);
+        }
+        assert!(bwe.acked_bitrate_estimator.current_estimate().is_none());
+        assert!(bwe.last_estimate().unwrap() < Bitrate::kbps(200));
+
+        // Nothing is lost from then on. Past the 2 s of the startup, in which such feedback does
+        // not reach the loss controller, the estimate is still the delay-based one.
+        for at in 5..30 {
+            feedback(&mut bwe, at, 18, 1);
+        }
+        assert!(bwe.loss_controller.has_acknowledged_bitrate());
+        assert_eq!(bwe.loss_controller.average_reported_loss_ratio(), 0.0);
+        assert_eq!(bwe.last_estimate(), Some(Bitrate::mbps(20)));
+
+        // Later loss counts, also while the delivered rate changes.
+        for at in 30..45 {
+            feedback(&mut bwe, at, 18, 2);
+        }
+        assert!(bwe.loss_controller.average_reported_loss_ratio() > 0.2);
+        assert!(bwe.last_estimate().unwrap() < Bitrate::mbps(2));
+    }
+
+    #[test]
+    fn first_probe_survives_estimator_reset() {
+        let mut bwe = Bwe::new(Bitrate::kbps(300));
+        for length in [Some(Duration::from_millis(7)), None] {
+            bwe.set_first_probe(length);
+            bwe.reset(Bitrate::kbps(200));
+            assert_eq!(bwe.first_probe(), length);
         }
     }
 

@@ -175,6 +175,7 @@ impl Session {
             let pacer = PacerImpl::leaky_bucket(rate * 2.0);
             let mut bwe = Bwe::new(rate);
             bwe.set_delay_margin(config.bwe_delay_margin);
+            bwe.set_first_probe(config.bwe_first_probe);
             (pacer, Some(bwe))
         } else {
             (PacerImpl::null(), None)
@@ -1642,6 +1643,15 @@ mod tests {
         let margin = |config: &RtcConfig| Session::new(config).bwe.map(|bwe| bwe.delay_margin());
         assert_eq!(margin(&config), Some(false));
         assert_eq!(margin(&config.set_bwe_delay_margin(true)), Some(true));
+    }
+
+    #[test]
+    fn the_first_probe_option_reaches_the_probe_control() {
+        let config = RtcConfig::default().enable_bwe(Some(Bitrate::kbps(300)));
+        let length = |config: &RtcConfig| Session::new(config).bwe.map(|bwe| bwe.first_probe());
+        assert_eq!(length(&config), Some(None));
+        let short = Some(Duration::from_millis(7));
+        assert_eq!(length(&config.set_bwe_first_probe(short)), Some(short));
     }
 
     #[test]

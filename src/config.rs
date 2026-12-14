@@ -46,6 +46,7 @@ pub struct RtcConfig {
     pub(crate) bwe_config: Option<BweConfig>,
     pub(crate) bwe_smoothing: bool,
     pub(crate) bwe_delay_margin: bool,
+    pub(crate) bwe_first_probe: Option<Duration>,
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
     pub(crate) reordering_timeout_audio: Option<Duration>,
@@ -569,6 +570,37 @@ impl RtcConfig {
         self.bwe_delay_margin
     }
 
+    /// Sets the length of the first probe, and leaves out the second one.
+    ///
+    /// Two probes go out when a connection starts, at 3 and 6 times the initial estimate, each at
+    /// most at twice the wanted bitrate and 15 ms long. Where that limit holds, both have the same
+    /// rate and the second one only adds to what a slow link has to queue before the first frame.
+    /// With a length set, the first one lasts that long and no second one follows.
+    ///
+    /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to `None`, which
+    /// sends both.
+    pub fn set_bwe_first_probe(mut self, length: Option<Duration>) -> Self {
+        self.bwe_first_probe = length;
+        self
+    }
+
+    /// Returns the setting of [`Self::set_bwe_first_probe()`].
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder();
+    ///
+    /// // Defaults to both probes.
+    /// assert_eq!(config.bwe_first_probe(), None);
+    ///
+    /// let length = Some(Duration::from_millis(7));
+    /// assert_eq!(config.set_bwe_first_probe(length).bwe_first_probe(), length);
+    /// ```
+    pub fn bwe_first_probe(&self) -> Option<Duration> {
+        self.bwe_first_probe
+    }
+
     /// Sets the number of packets held back for reordering audio packets.
     ///
     /// Str0m tries to deliver the frames in order. This number determines how many
@@ -967,6 +999,7 @@ impl Default for RtcConfig {
             bwe_config: None,
             bwe_smoothing: true,
             bwe_delay_margin: false,
+            bwe_first_probe: None,
             reordering_size_audio: 15,
             reordering_size_video: 30,
             reordering_timeout_audio: Some(Duration::from_secs(1)),

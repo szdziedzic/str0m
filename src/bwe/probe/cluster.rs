@@ -97,6 +97,14 @@ impl ProbeClusterConfig {
         self
     }
 
+    /// Whether this is a probe from before any estimate.
+    ///
+    /// It is short, and nothing follows it up if it reads too low. So the pacer sends each of its
+    /// bursts whole, and a burst that comes late makes up for the delay.
+    pub fn is_initial(&self) -> bool {
+        self.kind == ProbeKind::Initial
+    }
+
     /// Check if this probe was created during ALR.
     pub fn is_alr_probe(&self) -> bool {
         self.kind.is_alr()
@@ -272,7 +280,16 @@ impl ProbeClusterState {
         // It's time to send a new probe burst.
         // Calculate recommended probe size as target_bitrate * min_probe_delta.
         let min_delta = self.config.min_probe_delta();
-        let recommended_probe_size = self.config.target_bitrate * min_delta;
+        let mut recommended_probe_size = self.config.target_bitrate * min_delta;
+
+        // A late burst of the first probe also has what should have gone out by now. Without it,
+        // the wait that ended late lowers the rate that the probe reads.
+        if let (true, Some(started_at)) = (self.config.is_initial(), self.started_at) {
+            let elapsed = now.saturating_duration_since(started_at);
+            let due = self.config.target_bitrate * (elapsed + min_delta);
+            recommended_probe_size =
+                recommended_probe_size.max(due.saturating_sub(self.bytes_sent));
+        }
 
         // Ensure we request at least one padding packet worth of bytes even if min_delta is 0.
         let recommended_probe_size = DataSize::bytes(cmp::max(
@@ -432,6 +449,41 @@ mod test {
         state.test_set_state(DataSize::bytes(2200), 2, now + Duration::from_millis(1));
         assert_eq!(state.bytes_sent, DataSize::bytes(2200));
         assert_eq!(state.packets_sent, 2);
+    }
+
+    #[test]
+    fn a_late_burst_of_the_first_probe_makes_up_what_is_owed() {
+        // 24 Mbps is 6,000 bytes in each 2 ms, and 21,000 in 7 ms.
+        let bursts = |kind, waits: &[u64]| {
+            let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(24), kind)
+                .with_duration(Duration::from_millis(7));
+            let mut state = ProbeClusterState::new(config);
+            let mut now = Instant::now();
+            let mut burst = |now| {
+                let size = state.next_packet(now).unwrap();
+                state.record_packet(now, size);
+                size.as_bytes_usize()
+            };
+            let mut sizes = vec![burst(now)];
+            for wait in waits {
+                now += Duration::from_millis(*wait);
+                sizes.push(burst(now));
+            }
+            sizes
+        };
+
+        // On time, each burst has its 2 ms, and the last one what is left.
+        let first = ProbeKind::Initial;
+        assert_eq!(bursts(first, &[2, 2, 2]), [6_000, 6_000, 6_000, 3_000]);
+        // A wait of 3 ms adds 1 ms of data. The next burst owes nothing.
+        assert_eq!(bursts(first, &[3, 2]), [6_000, 9_000, 6_000]);
+        // It never has more than the probe has left.
+        assert_eq!(bursts(first, &[16]), [6_000, 15_000]);
+        // A later probe is sent as before.
+        assert_eq!(
+            bursts(ProbeKind::Exponential, &[3, 16]),
+            [6_000, 6_000, 6_000]
+        );
     }
 
     #[test]

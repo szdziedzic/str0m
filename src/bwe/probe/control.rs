@@ -127,6 +127,15 @@ impl ProbeControl {
         Self::default()
     }
 
+    /// The length of the first probe, with no second one after it. `None` sends both.
+    pub fn set_first_probe(&mut self, length: Option<Duration>) {
+        self.config.first_probe = length;
+    }
+
+    pub fn first_probe(&self) -> Option<Duration> {
+        self.config.first_probe
+    }
+
     pub fn enable(&mut self, v: bool) {
         if !self.enabled && v {
             self.enabled = true;
@@ -287,12 +296,14 @@ impl ProbeControl {
             return false;
         }
 
-        // Queue 3× and 6× of estimate.
+        // Queue 3× and 6× of estimate, or only the first one if its length is set.
         let p1 = estimate * self.config.first_exponential_probe_scale;
         let p2 = estimate * self.config.second_exponential_probe_scale;
 
         self.queue_probe(p1, ProbeKind::Initial, desired, now);
-        self.queue_probe(p2, ProbeKind::Initial, desired, now);
+        if self.config.first_probe.is_none() {
+            self.queue_probe(p2, ProbeKind::Initial, desired, now);
+        }
         true
     }
 
@@ -554,9 +565,14 @@ impl ProbeControl {
 
         let cluster_id = self.next_cluster_id.inc();
 
+        let duration = match kind {
+            ProbeKind::Initial => self.config.first_probe,
+            _ => None,
+        };
+
         let config = ProbeClusterConfig::new(cluster_id, bitrate, kind)
             .with_min_packet_count(self.config.min_probe_packets_sent)
-            .with_duration(self.config.min_probe_duration)
+            .with_duration(duration.unwrap_or(self.config.min_probe_duration))
             .with_min_probe_delta(self.config.min_probe_delta);
 
         // Threshold for further exponential probing (probe_bitrate * 0.7).
@@ -670,6 +686,9 @@ struct Config {
     min_probe_duration: Duration,  // 15ms
     min_probe_delta: Duration,     // 2ms
 
+    // The length of the first probe, with no second one after it. None sends both.
+    first_probe: Option<Duration>,
+
     // Gating / limits
     loss_limited_probe_scale: f64, // 1.5
 }
@@ -689,6 +708,8 @@ impl Default for Config {
             min_probe_packets_sent: 5,
             min_probe_duration: Duration::from_millis(15),
             min_probe_delta: Duration::from_millis(2),
+
+            first_probe: None,
 
             loss_limited_probe_scale: 1.5,
         }
@@ -713,6 +734,7 @@ impl BandwidthLimitedCause {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::rtp_::DataSize;
 
     #[test]
     fn initial_exponential_probes_are_queued_and_emitted_one_per_tick() {
@@ -740,6 +762,34 @@ mod test {
 
         // Queue drained - no more probes.
         assert!(pc.handle_timeout(now).is_none());
+    }
+
+    #[test]
+    fn a_length_for_the_first_probe_leaves_out_the_second() {
+        let mut pc = ProbeControl::new();
+        pc.set_first_probe(Some(Duration::from_millis(7)));
+        pc.enable(true);
+        let now = Instant::now();
+
+        pc.set_desired_bitrate(Bitrate::mbps(12));
+        pc.set_estimated_bitrate(Bitrate::mbps(20), BandwidthLimitedCause::DelayBasedLimited);
+
+        // Twice the wanted bitrate for 7 ms.
+        let first = pc.handle_timeout(now).unwrap();
+        assert_eq!(first.target_bitrate(), Bitrate::mbps(24));
+        assert_eq!(first.target_bytes(), DataSize::bytes(21_000));
+        assert!(pc.handle_timeout(now).is_none());
+
+        // Once more is wanted, what it measured is followed by a probe of the usual length.
+        let later = now + Duration::from_millis(100);
+        pc.set_desired_bitrate(Bitrate::mbps(20));
+        pc.set_estimated_bitrate(Bitrate::mbps(17), BandwidthLimitedCause::DelayBasedLimited);
+        let next = pc.handle_timeout(later).unwrap();
+        assert_eq!(next.target_bitrate(), Bitrate::mbps(34));
+        assert_eq!(
+            next.target_bytes(),
+            Bitrate::mbps(34) * Duration::from_millis(15)
+        );
     }
 
     #[test]

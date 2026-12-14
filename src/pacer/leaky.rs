@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::Pacer;
 use super::PaddingRequest;
+use super::QueuePriority;
 use super::QueueState;
 use crate::Reason;
 use crate::bwe_::ProbeClusterConfig;
@@ -288,8 +289,17 @@ impl LeakyBucketPacer {
             if self.adjusted_bitrate > Bitrate::ZERO {
                 // Check if we're actively probing and should use probe-specific timing
                 let poll_at = if let Some(probe) = self.probe_queue.front() {
-                    // During probe: use absolute time directly from probe state
-                    (probe.next_probe_time(), PacerReason::Probe1)
+                    // During probe: use absolute time directly from probe state. The padding of
+                    // the first probe is sized for a whole burst, so once queued it goes out: the
+                    // time between bursts must not hold back a burst's own packets.
+                    let whole_burst = probe.config().is_initial()
+                        && queue.snapshot.priority == QueuePriority::Padding;
+                    let at = if whole_burst {
+                        now
+                    } else {
+                        probe.next_probe_time()
+                    };
+                    (at, PacerReason::Probe1)
                 } else {
                     // Normal pacing: use relative offset based on debt
                     let drain_debt_time = self.media_debt / self.adjusted_bitrate;
@@ -522,6 +532,51 @@ mod test {
                 .handle_timeout(deadline, std::iter::once(queue))
                 .is_some()
         );
+    }
+
+    /// Packets in each burst of a probe at 24 Mbps for 7 ms, from a driver that sends one packet
+    /// each 20 µs.
+    fn probe_bursts(kind: crate::bwe_::ProbeKind) -> Vec<usize> {
+        const TURN: Duration = Duration::from_micros(20);
+        let mut now = Instant::now();
+        let mut queue = Queue::default();
+        let mut pacer = LeakyBucketPacer::new(Bitrate::mbps(40));
+        // A queue takes padding once something was sent on it.
+        queue.register_send(MidRid(Mid::from("003"), None), now);
+        handle_timeout_noisy(&mut pacer, &mut queue, now);
+        pacer.start_probe(
+            ProbeClusterConfig::new(0.into(), Bitrate::mbps(24), kind)
+                .with_duration(duration_ms(7)),
+        );
+
+        let mut bursts = vec![];
+        let mut last_sent = None;
+        while pacer.active_cluster().is_some() {
+            let wake = pacer.poll_timeout().0.unwrap();
+            now = wake.max(now + TURN);
+            handle_timeout_noisy(&mut pacer, &mut queue, now);
+            let Some((midrid, _)) = pacer.poll_queue() else {
+                continue;
+            };
+            let packet = queue.next_packet().unwrap();
+            pacer.register_send(now, packet.size().into(), midrid);
+            queue.register_send(midrid, now);
+            match last_sent.replace(now) {
+                Some(last) if now - last < duration_ms(1) => *bursts.last_mut().unwrap() += 1,
+                _ => bursts.push(1),
+            }
+        }
+        bursts
+    }
+
+    #[test]
+    fn the_first_probe_sends_each_burst_whole() {
+        use crate::bwe_::ProbeKind;
+
+        // 6,000 bytes each 2 ms, 21,000 in all, in packets of 1,200.
+        assert_eq!(probe_bursts(ProbeKind::Initial), [5, 5, 5, 3]);
+        // In a later probe the 2 ms also hold back the rest of the first burst.
+        assert_eq!(probe_bursts(ProbeKind::Exponential), [1, 5, 5, 5, 2]);
     }
 
     #[test]
