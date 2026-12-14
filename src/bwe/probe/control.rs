@@ -565,15 +565,16 @@ impl ProbeControl {
 
         let cluster_id = self.next_cluster_id.inc();
 
-        let duration = match kind {
+        let first_probe = match kind {
             ProbeKind::Initial => self.config.first_probe,
             _ => None,
         };
 
         let config = ProbeClusterConfig::new(cluster_id, bitrate, kind)
             .with_min_packet_count(self.config.min_probe_packets_sent)
-            .with_duration(duration.unwrap_or(self.config.min_probe_duration))
-            .with_min_probe_delta(self.config.min_probe_delta);
+            .with_duration(first_probe.unwrap_or(self.config.min_probe_duration))
+            .with_min_probe_delta(self.config.min_probe_delta)
+            .with_kept_rate(first_probe.is_some());
 
         // Threshold for further exponential probing (probe_bitrate * 0.7).
         let probe_further = bitrate * self.config.further_probe_threshold;
@@ -764,32 +765,55 @@ mod test {
         assert!(pc.handle_timeout(now).is_none());
     }
 
-    #[test]
-    fn a_length_for_the_first_probe_leaves_out_the_second() {
+    /// 20 Mbps to start from, and 12 wanted.
+    fn at_the_start(first_probe: Option<Duration>, now: Instant) -> ProbeControl {
         let mut pc = ProbeControl::new();
-        pc.set_first_probe(Some(Duration::from_millis(7)));
+        pc.set_first_probe(first_probe);
         pc.enable(true);
-        let now = Instant::now();
-
         pc.set_desired_bitrate(Bitrate::mbps(12));
         pc.set_estimated_bitrate(Bitrate::mbps(20), BandwidthLimitedCause::DelayBasedLimited);
+        assert!(pc.poll_timeout() <= now);
+        pc
+    }
 
-        // Twice the wanted bitrate for 7 ms.
-        let first = pc.handle_timeout(now).unwrap();
-        assert_eq!(first.target_bitrate(), Bitrate::mbps(24));
-        assert_eq!(first.target_bytes(), DataSize::bytes(21_000));
+    #[test]
+    fn a_length_for_the_first_probe_leaves_out_the_second() {
+        for (ms, bytes) in [(7, 21_000), (10, 30_000)] {
+            let now = Instant::now();
+            let mut pc = at_the_start(Some(Duration::from_millis(ms)), now);
+
+            // Twice the wanted bitrate for that long.
+            let first = pc.handle_timeout(now).unwrap();
+            assert_eq!(first.target_bitrate(), Bitrate::mbps(24));
+            assert_eq!(first.target_bytes(), DataSize::bytes(bytes));
+            assert!(first.keeps_rate());
+            assert!(pc.handle_timeout(now).is_none());
+
+            // Once more is wanted, what it measured is followed by a probe of the usual kind.
+            let later = now + Duration::from_millis(100);
+            pc.set_desired_bitrate(Bitrate::mbps(20));
+            pc.set_estimated_bitrate(Bitrate::mbps(17), BandwidthLimitedCause::DelayBasedLimited);
+            let next = pc.handle_timeout(later).unwrap();
+            assert_eq!(next.target_bitrate(), Bitrate::mbps(34));
+            assert_eq!(
+                next.target_bytes(),
+                Bitrate::mbps(34) * Duration::from_millis(15)
+            );
+            assert!(!next.keeps_rate());
+        }
+    }
+
+    #[test]
+    fn without_a_length_both_first_probes_are_as_before() {
+        let now = Instant::now();
+        let mut pc = at_the_start(None, now);
+        for _ in 0..2 {
+            let probe = pc.handle_timeout(now).unwrap();
+            assert_eq!(probe.target_bitrate(), Bitrate::mbps(24));
+            assert_eq!(probe.target_bytes(), DataSize::bytes(45_000));
+            assert!(!probe.keeps_rate());
+        }
         assert!(pc.handle_timeout(now).is_none());
-
-        // Once more is wanted, what it measured is followed by a probe of the usual length.
-        let later = now + Duration::from_millis(100);
-        pc.set_desired_bitrate(Bitrate::mbps(20));
-        pc.set_estimated_bitrate(Bitrate::mbps(17), BandwidthLimitedCause::DelayBasedLimited);
-        let next = pc.handle_timeout(later).unwrap();
-        assert_eq!(next.target_bitrate(), Bitrate::mbps(34));
-        assert_eq!(
-            next.target_bytes(),
-            Bitrate::mbps(34) * Duration::from_millis(15)
-        );
     }
 
     #[test]

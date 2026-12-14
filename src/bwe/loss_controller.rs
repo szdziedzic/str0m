@@ -191,11 +191,6 @@ impl LossController {
         self.acknowledged_bitrate = acknowledged_bitrate;
     }
 
-    /// Whether a delivered rate was ever set.
-    pub fn has_acknowledged_bitrate(&self) -> bool {
-        self.acknowledged_bitrate.is_valid()
-    }
-
     /// Set ALR start time from the ALR detector.
     pub fn set_alr_start_time(&mut self, alr_start: Option<Instant>) {
         let was_in_alr = self.was_in_alr;
@@ -229,8 +224,8 @@ impl LossController {
     /// Reset all observations.
     ///
     /// Called when ALR state transitions to avoid mixing traffic patterns
-    /// from different network utilization regimes, and when the first delivered
-    /// rate is known.
+    /// from different network utilization regimes, and with the option for one
+    /// short first probe, when the first delivered rate is known.
     pub fn reset_observations(&mut self) {
         self.partial_observation = PartialObservation::new();
         self.last_send_time_most_recent_observation = Timestamp::DistantFuture;
@@ -828,7 +823,7 @@ impl LossController {
             .unwrap_or(self.max_bitrate)
     }
 
-    pub fn average_reported_loss_ratio(&self) -> f64 {
+    pub(super) fn average_reported_loss_ratio(&self) -> f64 {
         let mut total = 0_f64;
         let mut lost = 0_f64;
 

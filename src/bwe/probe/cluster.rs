@@ -38,6 +38,9 @@ pub struct ProbeClusterConfig {
 
     /// The kind of probe this is.
     kind: ProbeKind,
+
+    /// See [`Self::with_kept_rate`].
+    keeps_rate: bool,
 }
 
 /// Kind of probe
@@ -75,6 +78,7 @@ impl ProbeClusterConfig {
             // WebRTC default for general probing (not initial/network-state): 2ms.
             min_probe_delta: Duration::from_millis(2),
             kind,
+            keeps_rate: false,
         }
     }
 
@@ -97,12 +101,16 @@ impl ProbeClusterConfig {
         self
     }
 
-    /// Whether this is a probe from before any estimate.
-    ///
-    /// It is short, and nothing follows it up if it reads too low. So the pacer sends each of its
-    /// bursts whole, and a burst that comes late makes up for the delay.
-    pub fn is_initial(&self) -> bool {
-        self.kind == ProbeKind::Initial
+    /// Keep this probe at its rate: the pacer sends each burst whole, and a burst that comes late
+    /// makes up for the delay. For a short probe, which would otherwise read too low.
+    pub fn with_kept_rate(mut self, keeps_rate: bool) -> Self {
+        self.keeps_rate = keeps_rate;
+        self
+    }
+
+    /// The setting of [`Self::with_kept_rate`].
+    pub fn keeps_rate(&self) -> bool {
+        self.keeps_rate
     }
 
     /// Check if this probe was created during ALR.
@@ -282,9 +290,9 @@ impl ProbeClusterState {
         let min_delta = self.config.min_probe_delta();
         let mut recommended_probe_size = self.config.target_bitrate * min_delta;
 
-        // A late burst of the first probe also has what should have gone out by now. Without it,
-        // the wait that ended late lowers the rate that the probe reads.
-        if let (true, Some(started_at)) = (self.config.is_initial(), self.started_at) {
+        // A late burst also has what should have gone out by now. Without it, the wait that ended
+        // late lowers the rate that the probe reads.
+        if let (true, Some(started_at)) = (self.config.keeps_rate(), self.started_at) {
             let elapsed = now.saturating_duration_since(started_at);
             let due = self.config.target_bitrate * (elapsed + min_delta);
             recommended_probe_size =
@@ -452,11 +460,12 @@ mod test {
     }
 
     #[test]
-    fn a_late_burst_of_the_first_probe_makes_up_what_is_owed() {
+    fn a_late_burst_of_a_probe_that_keeps_its_rate_makes_up_what_is_owed() {
         // 24 Mbps is 6,000 bytes in each 2 ms, and 21,000 in 7 ms.
-        let bursts = |kind, waits: &[u64]| {
-            let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(24), kind)
-                .with_duration(Duration::from_millis(7));
+        let bursts = |keeps_rate, length, waits: &[u64]| {
+            let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(24), ProbeKind::Initial)
+                .with_duration(Duration::from_millis(length))
+                .with_kept_rate(keeps_rate);
             let mut state = ProbeClusterState::new(config);
             let mut now = Instant::now();
             let mut burst = |now| {
@@ -473,17 +482,15 @@ mod test {
         };
 
         // On time, each burst has its 2 ms, and the last one what is left.
-        let first = ProbeKind::Initial;
-        assert_eq!(bursts(first, &[2, 2, 2]), [6_000, 6_000, 6_000, 3_000]);
+        let full = [6_000, 6_000, 6_000, 3_000];
+        assert_eq!(bursts(true, 7, &[2, 2, 2]), full);
         // A wait of 3 ms adds 1 ms of data. The next burst owes nothing.
-        assert_eq!(bursts(first, &[3, 2]), [6_000, 9_000, 6_000]);
-        // It never has more than the probe has left.
-        assert_eq!(bursts(first, &[16]), [6_000, 15_000]);
-        // A later probe is sent as before.
-        assert_eq!(
-            bursts(ProbeKind::Exponential, &[3, 16]),
-            [6_000, 6_000, 6_000]
-        );
+        assert_eq!(bursts(true, 7, &[3, 2]), [6_000, 9_000, 6_000]);
+        // It never has more than the probe has left, also in a longer one.
+        assert_eq!(bursts(true, 7, &[16]), [6_000, 15_000]);
+        assert_eq!(bursts(true, 10, &[16]), [6_000, 24_000]);
+        // Any other probe is sent as before.
+        assert_eq!(bursts(false, 7, &[3, 16]), [6_000, 6_000, 6_000]);
     }
 
     #[test]

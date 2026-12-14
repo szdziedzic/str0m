@@ -577,8 +577,13 @@ impl RtcConfig {
     /// rate and the second one only adds to what a slow link has to queue before the first frame.
     /// With a length set, the first one lasts that long and no second one follows.
     ///
+    /// A short probe has to read its rate right, so this one is kept at it: each of its bursts is
+    /// sent whole, and a burst that comes late has what should have gone out by then as well. The
+    /// loss from before the first delivered rate, which is mostly that of a sender that has
+    /// measured nothing yet, is forgotten once that rate is known.
+    ///
     /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to `None`, which
-    /// sends both.
+    /// sends both and does none of this.
     pub fn set_bwe_first_probe(mut self, length: Option<Duration>) -> Self {
         self.bwe_first_probe = length;
         self

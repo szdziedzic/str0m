@@ -289,10 +289,10 @@ impl LeakyBucketPacer {
             if self.adjusted_bitrate > Bitrate::ZERO {
                 // Check if we're actively probing and should use probe-specific timing
                 let poll_at = if let Some(probe) = self.probe_queue.front() {
-                    // During probe: use absolute time directly from probe state. The padding of
-                    // the first probe is sized for a whole burst, so once queued it goes out: the
-                    // time between bursts must not hold back a burst's own packets.
-                    let whole_burst = probe.config().is_initial()
+                    // During probe: use absolute time directly from probe state. In a probe that
+                    // keeps its rate, the time between bursts does not hold back a burst's own
+                    // packets: padding is queued a whole burst at a time, and then goes out.
+                    let whole_burst = probe.config().keeps_rate()
                         && queue.snapshot.priority == QueuePriority::Padding;
                     let at = if whole_burst {
                         now
@@ -536,7 +536,9 @@ mod test {
 
     /// Packets in each burst of a probe at 24 Mbps for 7 ms, from a driver that sends one packet
     /// each 20 µs.
-    fn probe_bursts(kind: crate::bwe_::ProbeKind) -> Vec<usize> {
+    fn probe_bursts(keeps_rate: bool) -> Vec<usize> {
+        use crate::bwe_::ProbeKind;
+
         const TURN: Duration = Duration::from_micros(20);
         let mut now = Instant::now();
         let mut queue = Queue::default();
@@ -545,8 +547,9 @@ mod test {
         queue.register_send(MidRid(Mid::from("003"), None), now);
         handle_timeout_noisy(&mut pacer, &mut queue, now);
         pacer.start_probe(
-            ProbeClusterConfig::new(0.into(), Bitrate::mbps(24), kind)
-                .with_duration(duration_ms(7)),
+            ProbeClusterConfig::new(0.into(), Bitrate::mbps(24), ProbeKind::Initial)
+                .with_duration(duration_ms(7))
+                .with_kept_rate(keeps_rate),
         );
 
         let mut bursts = vec![];
@@ -570,13 +573,11 @@ mod test {
     }
 
     #[test]
-    fn the_first_probe_sends_each_burst_whole() {
-        use crate::bwe_::ProbeKind;
-
+    fn a_probe_that_keeps_its_rate_sends_each_burst_whole() {
         // 6,000 bytes each 2 ms, 21,000 in all, in packets of 1,200.
-        assert_eq!(probe_bursts(ProbeKind::Initial), [5, 5, 5, 3]);
-        // In a later probe the 2 ms also hold back the rest of the first burst.
-        assert_eq!(probe_bursts(ProbeKind::Exponential), [1, 5, 5, 5, 2]);
+        assert_eq!(probe_bursts(true), [5, 5, 5, 3]);
+        // In any other probe the 2 ms also hold back the rest of the first burst.
+        assert_eq!(probe_bursts(false), [1, 5, 5, 5, 2]);
     }
 
     #[test]

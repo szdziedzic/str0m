@@ -248,12 +248,21 @@ impl SendSideBandwidthEstimator {
         }
         acked_packets.sort_by(AckedPacket::order_by_receive_time);
 
+        let rate_known = self.acked_bitrate_estimator.current_estimate().is_some();
         for acked_packet in acked_packets.iter() {
             self.acked_bitrate_estimator
                 .update(acked_packet.remote_recv_time, acked_packet.size);
         }
 
         let acked_bitrate = self.acked_bitrate_estimator.current_estimate();
+
+        // With one short first probe, the loss from before the first delivered rate is forgotten.
+        // That was sent at a rate that nothing had measured. In the average it would hold the
+        // estimate at the delivered rate for seconds, and a sender that follows the estimate then
+        // delivers less each time. The loss in these records is added below and counts.
+        if !rate_known && acked_bitrate.is_some() && self.probe_control.first_probe().is_some() {
+            self.loss_controller.reset_observations();
+        }
 
         // Use the latest probe result from this update, if any
         let probe_result = latest_probe_result;
@@ -292,12 +301,6 @@ impl SendSideBandwidthEstimator {
         }
 
         if let Some(acked_bitrate) = acked_bitrate {
-            // What was lost before the first delivered rate was sent at a rate that nothing had
-            // measured. In the average it would hold the estimate at the delivered rate for
-            // seconds, and a sender that follows the estimate then delivers less each time.
-            if !self.loss_controller.has_acknowledged_bitrate() {
-                self.loss_controller.reset_observations();
-            }
             self.loss_controller.set_acknowledged_bitrate(acked_bitrate);
         }
 
@@ -925,50 +928,116 @@ mod test {
         }
     }
 
-    #[test]
-    fn loss_from_before_the_first_delivered_rate_does_not_hold_the_estimate() {
-        const EVERY: Duration = Duration::from_millis(100);
-        let start = Instant::now();
-        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(20));
-        let mut sequence = 0u64;
-        // Sends this many packets evenly over 100 ms, of which one in `one_in` arrives, and
-        // gives the feedback for them.
-        let mut feedback = |bwe: &mut SendSideBandwidthEstimator, at: u32, count, one_in| {
-            let begin = start + EVERY * at;
+    /// An estimator at 20 Mbps, and the reports of a link that loses four of five packets from the
+    /// start. The report at 5 is the first that gives a delivered rate.
+    struct LossyStart {
+        bwe: SendSideBandwidthEstimator,
+        start: Instant,
+        sequence: u64,
+        at: u32,
+    }
+
+    impl LossyStart {
+        fn new(first_probe: Option<Duration>) -> Self {
+            let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(20));
+            bwe.probe_control.set_first_probe(first_probe);
+            let mut link = LossyStart {
+                bwe,
+                start: Instant::now(),
+                sequence: 0,
+                at: 0,
+            };
+            for _ in 0..5 {
+                link.report(80, 5);
+            }
+            assert!(!link.rate_known());
+            assert_eq!(link.average(), 0.8);
+            link
+        }
+
+        /// The feedback for this many packets sent over 100 ms, of which one in `one_in` arrived.
+        fn report(&mut self, count: u32, one_in: u32) {
+            const EVERY: Duration = Duration::from_millis(100);
+            let begin = self.start + EVERY * self.at;
             let now = begin + EVERY + Duration::from_millis(20);
             let records: Vec<_> = (0..count)
                 .map(|i| {
                     let sent = begin + EVERY * i / count;
                     let got = (i % one_in == 0).then_some(sent + Duration::from_millis(10));
-                    sequence += 1;
-                    TwccSendRecord::test_new(TwccPacketId::new(sequence), sent, 1200, now, got)
+                    self.sequence += 1;
+                    let id = TwccPacketId::new(self.sequence);
+                    TwccSendRecord::test_new(id, sent, 1200, now, got)
                 })
                 .collect();
-            bwe.update(records.iter(), now);
-        };
-
-        // Four of five packets are lost, until just before 500 ms give a delivered rate.
-        for at in 0..5 {
-            feedback(&mut bwe, at, 80, 5);
+            self.at += 1;
+            self.bwe.update(records.iter(), now);
         }
-        assert!(bwe.acked_bitrate_estimator.current_estimate().is_none());
-        assert!(bwe.last_estimate().unwrap() < Bitrate::kbps(200));
 
-        // Nothing is lost from then on. Past the 2 s of the startup, in which such feedback does
-        // not reach the loss controller, the estimate is still the delay-based one.
-        for at in 5..30 {
-            feedback(&mut bwe, at, 18, 1);
+        fn rate_known(&self) -> bool {
+            self.bwe
+                .acked_bitrate_estimator
+                .current_estimate()
+                .is_some()
         }
-        assert!(bwe.loss_controller.has_acknowledged_bitrate());
-        assert_eq!(bwe.loss_controller.average_reported_loss_ratio(), 0.0);
-        assert_eq!(bwe.last_estimate(), Some(Bitrate::mbps(20)));
 
-        // Later loss counts, also while the delivered rate changes.
-        for at in 30..45 {
-            feedback(&mut bwe, at, 18, 2);
+        fn average(&self) -> f64 {
+            self.bwe.loss_controller.average_reported_loss_ratio()
         }
-        assert!(bwe.loss_controller.average_reported_loss_ratio() > 0.2);
-        assert!(bwe.last_estimate().unwrap() < Bitrate::mbps(2));
+    }
+
+    const SHORT: Option<Duration> = Some(Duration::from_millis(7));
+
+    #[test]
+    fn loss_from_before_the_first_delivered_rate_is_forgotten_when_that_is_known() {
+        for (first_probe, average, estimate) in [
+            (SHORT, 0.0, Bitrate::mbps(20)),
+            (Some(Duration::from_millis(10)), 0.0, Bitrate::mbps(20)),
+            // Without the option that loss stays, and holds the estimate at the delivered rate.
+            (None, 0.8, Bitrate::kbps(1728)),
+        ] {
+            let mut link = LossyStart::new(first_probe);
+            assert!(link.bwe.last_estimate().unwrap() < Bitrate::kbps(200));
+
+            // In the first 2 s such a report does not reach the loss controller. The loss is
+            // forgotten all the same.
+            link.report(18, 1);
+            assert!(link.rate_known());
+            assert_eq!(link.average(), average);
+
+            // Past the 2 s the estimate is the delay-based one, or held.
+            while link.at < 23 {
+                link.report(18, 1);
+            }
+            assert_eq!(link.bwe.last_estimate(), Some(estimate));
+        }
+    }
+
+    #[test]
+    fn loss_in_the_report_of_the_first_delivered_rate_counts() {
+        let mut link = LossyStart::new(SHORT);
+        link.report(80, 5);
+        assert!(link.rate_known());
+        assert_eq!(link.average(), 0.0);
+        // 64 packets of that report are lost, and no others. They are in the first observation
+        // that is complete after it.
+        while link.average() == 0.0 {
+            link.report(18, 1);
+            assert!(link.at < 30, "the loss was dropped");
+        }
+        assert_eq!(link.at, 22);
+    }
+
+    #[test]
+    fn later_loss_is_forgotten_no_more() {
+        let mut link = LossyStart::new(SHORT);
+        while link.at < 20 {
+            link.report(18, 1);
+        }
+        while link.at < 35 {
+            link.report(18, 2);
+        }
+        assert!(link.average() > 0.2);
+        assert!(link.bwe.last_estimate().unwrap() < Bitrate::mbps(2));
     }
 
     #[test]
