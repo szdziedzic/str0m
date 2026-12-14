@@ -534,9 +534,8 @@ mod test {
         );
     }
 
-    /// Packets in each burst of a probe at 24 Mbps for 7 ms, from a driver that sends one packet
-    /// each 20 µs.
-    fn probe_bursts(keeps_rate: bool) -> Vec<usize> {
+    /// Packets in each burst of a probe at 24 Mbps, from a driver that sends one packet each 20 µs.
+    fn probe_bursts(length_ms: u64, keeps_rate: bool) -> Vec<usize> {
         use crate::bwe_::ProbeKind;
 
         const TURN: Duration = Duration::from_micros(20);
@@ -548,7 +547,7 @@ mod test {
         handle_timeout_noisy(&mut pacer, &mut queue, now);
         pacer.start_probe(
             ProbeClusterConfig::new(0.into(), Bitrate::mbps(24), ProbeKind::Initial)
-                .with_duration(duration_ms(7))
+                .with_duration(duration_ms(length_ms))
                 .with_kept_rate(keeps_rate),
         );
 
@@ -574,10 +573,11 @@ mod test {
 
     #[test]
     fn a_probe_that_keeps_its_rate_sends_each_burst_whole() {
-        // 6,000 bytes each 2 ms, 21,000 in all, in packets of 1,200.
-        assert_eq!(probe_bursts(true), [5, 5, 5, 3]);
+        // 6,000 bytes each 2 ms in packets of 1,200, 21,000 in all for 7 ms and 30,000 for 10.
+        assert_eq!(probe_bursts(7, true), [5, 5, 5, 3]);
+        assert_eq!(probe_bursts(10, true), [5, 5, 5, 5, 5]);
         // In any other probe the 2 ms also hold back the rest of the first burst.
-        assert_eq!(probe_bursts(false), [1, 5, 5, 5, 2]);
+        assert_eq!(probe_bursts(7, false), [1, 5, 5, 5, 2]);
     }
 
     #[test]

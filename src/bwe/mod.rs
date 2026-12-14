@@ -1019,16 +1019,27 @@ mod test {
         assert!(link.rate_known());
         assert_eq!(link.average(), 0.0);
         // 64 packets of that report are lost, and no others. They are in the first observation
-        // that is complete after it.
+        // that is complete after it, with the 18 of one more report.
         while link.average() == 0.0 {
             link.report(18, 1);
             assert!(link.at < 30, "the loss was dropped");
         }
         assert_eq!(link.at, 22);
+        assert_eq!(link.average(), 64.0 / 98.0);
     }
 
     #[test]
     fn later_loss_is_forgotten_no_more() {
+        // In the first 2 s: the first rate comes with the first of these reports, and the fourth
+        // completes an observation.
+        let mut link = LossyStart::new(SHORT);
+        for average in [0.0, 0.0, 0.0, 0.5] {
+            link.report(80, 2);
+            assert!(link.rate_known());
+            assert_eq!(link.average(), average);
+        }
+
+        // And after them.
         let mut link = LossyStart::new(SHORT);
         while link.at < 20 {
             link.report(18, 1);
