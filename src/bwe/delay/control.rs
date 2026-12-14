@@ -16,6 +16,8 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_TWCC_GAP: Duration = Duration::from_millis(500);
 /// RFC 6298: Exponentially Weighted Moving Average smoothing factor for RTT (alpha = 1/8)
 const RTT_SMOOTHING_FACTOR: f64 = 0.125;
+/// The least the estimate can be lowered to.
+const MIN_BITRATE: Bitrate = Bitrate::kbps(40);
 
 /// Delay controller for googcc inspired BWE.
 ///
@@ -47,7 +49,7 @@ impl DelayController {
         Self {
             arrival_group_accumulator: ArrivalGroupAccumulator::default(),
             trendline_estimator: TrendlineEstimator::new(20),
-            rate_control: RateControl::new(initial_bitrate, Bitrate::kbps(40), Bitrate::gbps(10)),
+            rate_control: RateControl::new(initial_bitrate, MIN_BITRATE, Bitrate::gbps(10)),
             last_estimate: Some(initial_bitrate),
             smoothed_rtt: MovingAverage::new(RTT_SMOOTHING_FACTOR),
             max_rtt_history: VecDeque::default(),
@@ -151,8 +153,10 @@ impl DelayController {
         );
     }
 
-    /// Lower the estimate to `bitrate` if it is above that, and return the estimate.
+    /// Lower the estimate to `bitrate`, or to the least the rate control allows, if it is above
+    /// that, and return the estimate.
     pub fn lower_estimate_to(&mut self, bitrate: Bitrate, now: Instant) -> Option<Bitrate> {
+        let bitrate = bitrate.max(MIN_BITRATE);
         if self.last_estimate.is_some_and(|e| e > bitrate) {
             // As for a probe's result, the rate control's state stays as it is.
             self.rate_control.set_probe_result(bitrate, now);
@@ -282,6 +286,11 @@ mod test {
         let estimate = c.lower_estimate_to(Bitrate::mbps(2), now);
         assert_eq!(estimate, Some(Bitrate::mbps(2)));
         assert_eq!(c.last_estimate(), estimate);
+
+        // It can start under the least that it can be lowered to.
+        let mut c = DelayController::new(Bitrate::kbps(35));
+        let estimate = c.lower_estimate_to(Bitrate::kbps(28), now);
+        assert_eq!(estimate, Some(Bitrate::kbps(35)));
     }
 
     /// Give `c` one report of `n` packets sent at 6 Mbps and received at 1.5 Mbps, and return

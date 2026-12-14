@@ -1195,6 +1195,12 @@ impl TwccSendRecord {
             }),
         }
     }
+
+    /// Test-only: an earlier report had told of the packet, as lost.
+    pub(crate) fn test_lost_before(mut self) -> Self {
+        self.recv_report.as_mut().unwrap().lost_before = true;
+        self
+    }
 }
 
 #[derive(Debug, Copy, Clone)]

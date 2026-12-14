@@ -224,8 +224,8 @@ impl LossController {
     /// Reset all observations.
     ///
     /// Called when ALR state transitions to avoid mixing traffic patterns
-    /// from different network utilization regimes.
-    fn reset_observations(&mut self) {
+    /// from different network utilization regimes, and when they hold the loss of an outage.
+    pub fn reset_observations(&mut self) {
         self.partial_observation = PartialObservation::new();
         self.last_send_time_most_recent_observation = Timestamp::DistantFuture;
 
